@@ -261,6 +261,68 @@ void main() {
     expect(find.text('22°'), findsOneWidget);
   });
 
+  testWidgets(
+      'the map shows verification badges when leaderboard is unlocked and toggles mutually with temperatures',
+      (tester) async {
+    final files = defaultFiles();
+    final customLatest = jsonDecode(files['latest.json']!);
+    customLatest['stations'][0]['t2m_max'] = 22.4;
+    files['latest.json'] = jsonEncode(customLatest);
+
+    final unlocked = jsonDecode(fixture('leaderboard_unlocked.json'));
+    unlocked['cells'] = [
+      {
+        'location': 'La Quiaca Observatorio',
+        'variable': 't2m_max',
+        'model': 'ecmwf_ifs025',
+        'lead_day': 0,
+        'n_pairs': 14,
+        'n_missing': 0,
+        'insufficient': false,
+        'crpss_vs_climatology': 0.68,
+      },
+      {
+        'location': 'Buenos Aires Observatorio',
+        'variable': 't2m_max',
+        'model': 'ecmwf_ifs025',
+        'lead_day': 0,
+        'n_pairs': 5,
+        'n_missing': 0,
+        'insufficient': true,
+        'crpss_vs_climatology': null,
+      },
+    ];
+    files['leaderboard.json'] = jsonEncode(unlocked);
+
+    await pumpApp(tester, files: files, tileProvider: BlankTileProvider());
+    await tester.tap(find.text(en.stationsViewMap));
+    await tester.pumpAndSettle();
+
+    // Verification toggle button exists
+    expect(find.byKey(const ValueKey('map_verification_toggle')), findsOneWidget);
+    expect(find.byKey(const ValueKey('map_temp_toggle')), findsOneWidget);
+
+    // Initial state: temperatures are on, verification is off
+    expect(find.text('22°'), findsOneWidget);
+    expect(find.text('+68%'), findsNothing);
+
+    // Tapping verification toggle activates verification and deactivates temperatures
+    await tester.tap(find.byKey(const ValueKey('map_verification_toggle')));
+    await tester.pumpAndSettle();
+
+    // Verification badges are visible, temperature badge is hidden
+    expect(find.text('22°'), findsNothing);
+    expect(find.text('+68%'), findsOneWidget);
+    expect(find.text('Insuf.'), findsOneWidget);
+
+    // Tapping temperature toggle activates temperatures and turns off verification
+    await tester.tap(find.byKey(const ValueKey('map_temp_toggle')));
+    await tester.pumpAndSettle();
+    expect(find.text('22°'), findsOneWidget);
+    expect(find.text('+68%'), findsNothing);
+    expect(find.text('Insuf.'), findsNothing);
+  });
+
   testWidgets('the map toggles between OSM and NASA GIBS satellite layer',
       (tester) async {
     final files = defaultFiles();

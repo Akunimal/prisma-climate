@@ -13,6 +13,7 @@ import '../map_tiles.dart';
 import '../nearest_station.dart';
 import '../search_text.dart';
 import '../station_bounds.dart';
+import '../station_verification.dart';
 
 /// Cap on the place results rendered for one query.
 const int kMaxPlaceResults = 20;
@@ -27,6 +28,7 @@ class StationsScreen extends StatefulWidget {
     this.repository,
     this.regionId,
     this.locationProvider,
+    this.leaderboard,
   });
 
   final LatestDocument latest;
@@ -36,6 +38,7 @@ class StationsScreen extends StatefulWidget {
   final PrismaRepository? repository;
   final String? regionId;
   final LocationProvider? locationProvider;
+  final LeaderboardDocument? leaderboard;
 
   @override
   State<StationsScreen> createState() => _StationsScreenState();
@@ -49,6 +52,9 @@ class _StationsScreenState extends State<StationsScreen> {
   bool _tilesFailed = false;
   bool _legendExpanded = false;
   bool _showTemperatures = true;
+  bool _showVerification = false;
+  LeaderboardDocument? _leaderboard;
+  Map<String, StationVerificationMetric> _verificationMetrics = const {};
   String _selectedRegion = 'all';
   bool _showSatellite = false;
   int _satelliteFallbackDays = 0;
@@ -67,6 +73,32 @@ class _StationsScreenState extends State<StationsScreen> {
   void initState() {
     super.initState();
     _loadView();
+    if (widget.leaderboard != null) {
+      _leaderboard = widget.leaderboard;
+      _verificationMetrics = resolveStationVerificationMetrics(widget.leaderboard);
+    } else if (widget.repository != null) {
+      _loadLeaderboard();
+    }
+  }
+
+  @override
+  void didUpdateWidget(StationsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.leaderboard != oldWidget.leaderboard) {
+      _leaderboard = widget.leaderboard;
+      _verificationMetrics = resolveStationVerificationMetrics(widget.leaderboard);
+    }
+  }
+
+  Future<void> _loadLeaderboard() async {
+    try {
+      final lb = await widget.repository?.loadLeaderboard();
+      if (!mounted || lb == null) return;
+      setState(() {
+        _leaderboard = lb;
+        _verificationMetrics = resolveStationVerificationMetrics(lb);
+      });
+    } catch (_) {}
   }
 
   Future<void> _loadView() async {
@@ -721,37 +753,69 @@ class _StationsScreenState extends State<StationsScreen> {
               markers: mapStations.map((station) {
                 final selected = station.id == _selectedMarkerId;
                 final hasTemp = _showTemperatures && station.t2mMax != null;
-                final width = hasTemp ? (selected ? 60.0 : 52.0) : (selected ? 26.0 : 18.0);
-                final height = hasTemp ? (selected ? 28.0 : 24.0) : (selected ? 26.0 : 18.0);
+                final hasVerif = _showVerification && _leaderboard != null;
+                final verifMetric = hasVerif
+                    ? (_verificationMetrics[station.name] ??
+                        const StationVerificationMetric(
+                          status: StationVerificationStatus.noData,
+                        ))
+                    : null;
+                final hasBadge = hasTemp || (hasVerif && verifMetric != null);
+                final width = hasBadge
+                    ? (selected ? 64.0 : 54.0)
+                    : (selected ? 26.0 : 18.0);
+                final height = hasBadge
+                    ? (selected ? 28.0 : 24.0)
+                    : (selected ? 26.0 : 18.0);
+
+                final String badgeLabel;
+                if (hasVerif && verifMetric != null) {
+                  badgeLabel = '${station.name}: CRPSS ${verifMetric.badgeText()}';
+                } else if (hasTemp) {
+                  badgeLabel = '${station.name}: ${station.t2mMax!.round()}°';
+                } else {
+                  badgeLabel = station.name;
+                }
+
+                final String tooltipMessage;
+                if (hasVerif && verifMetric != null) {
+                  tooltipMessage = verifMetric.tooltipText(station.name);
+                } else if (hasTemp) {
+                  tooltipMessage = '${station.name} (${station.t2mMax!.round()}°)';
+                } else {
+                  tooltipMessage = station.name;
+                }
+
                 return Marker(
                   point: LatLng(station.lat, station.lon),
                   width: width,
                   height: height,
                   child: Semantics(
-                    label: hasTemp
-                        ? '${station.name}: ${station.t2mMax!.round()}°'
-                        : station.name,
+                    label: badgeLabel,
                     button: true,
                     child: GestureDetector(
                       onTap: () => _openCard(station),
                       child: Tooltip(
-                        message: hasTemp
-                            ? '${station.name} (${station.t2mMax!.round()}°)'
-                            : station.name,
-                        child: hasTemp
+                        message: tooltipMessage,
+                        child: hasBadge
                             ? Container(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 3,
                                   vertical: 1,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: theme.colorScheme.surface,
+                                  color: _badgeBackgroundColor(
+                                    theme,
+                                    hasVerif ? verifMetric : null,
+                                  ),
                                   borderRadius: BorderRadius.circular(12),
                                   border: Border.all(
-                                    color: selected
-                                        ? theme.colorScheme.primary
-                                        : (zoneColors[station.climateZone] ??
-                                            Colors.black87),
+                                    color: _badgeBorderColor(
+                                      theme,
+                                      selected,
+                                      zoneColors[station.climateZone],
+                                      hasVerif ? verifMetric : null,
+                                    ),
                                     width: selected ? 2.2 : 1.2,
                                   ),
                                   boxShadow: [
@@ -764,33 +828,46 @@ class _StationsScreenState extends State<StationsScreen> {
                                     ),
                                   ],
                                 ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    Container(
-                                      width: 6,
-                                      height: 6,
-                                      decoration: BoxDecoration(
-                                        color: zoneColors[station.climateZone],
-                                        shape: BoxShape.circle,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 2),
-                                    Flexible(
-                                      child: Text(
-                                        '${station.t2mMax!.round()}°',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.clip,
-                                        style: TextStyle(
-                                          fontSize: selected ? 11 : 10,
-                                          fontWeight: FontWeight.bold,
-                                          color: theme.colorScheme.onSurface,
+                                child: hasVerif && verifMetric != null
+                                    ? Center(
+                                        child: Text(
+                                          verifMetric.badgeText(),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.clip,
+                                          style: TextStyle(
+                                            fontSize: selected ? 11 : 10,
+                                            fontWeight: FontWeight.bold,
+                                            color: _badgeTextColor(theme, verifMetric),
+                                          ),
                                         ),
+                                      )
+                                    : Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        mainAxisAlignment: MainAxisAlignment.center,
+                                        children: [
+                                          Container(
+                                            width: 6,
+                                            height: 6,
+                                            decoration: BoxDecoration(
+                                              color: zoneColors[station.climateZone],
+                                              shape: BoxShape.circle,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 2),
+                                          Flexible(
+                                            child: Text(
+                                              '${station.t2mMax!.round()}°',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.clip,
+                                              style: TextStyle(
+                                                fontSize: selected ? 11 : 10,
+                                                fontWeight: FontWeight.bold,
+                                                color: theme.colorScheme.onSurface,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
                                       ),
-                                    ),
-                                  ],
-                                ),
                               )
                             : Container(
                                 decoration: BoxDecoration(
@@ -1028,9 +1105,12 @@ class _StationsScreenState extends State<StationsScreen> {
                   child: InkWell(
                     key: const ValueKey('map_temp_toggle'),
                     borderRadius: BorderRadius.circular(8),
-                    onTap: () => setState(
-                      () => _showTemperatures = !_showTemperatures,
-                    ),
+                    onTap: () => setState(() {
+                      _showTemperatures = !_showTemperatures;
+                      if (_showTemperatures) {
+                        _showVerification = false;
+                      }
+                    }),
                     child: Padding(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 10,
@@ -1054,6 +1134,52 @@ class _StationsScreenState extends State<StationsScreen> {
                             style: theme.textTheme.labelMedium?.copyWith(
                               fontWeight: FontWeight.bold,
                               color: _showTemperatures
+                                  ? theme.colorScheme.primary
+                                  : theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+              if (_leaderboard != null || _verificationMetrics.isNotEmpty) ...[
+                const SizedBox(width: 6),
+                Card(
+                  elevation: 2,
+                  child: InkWell(
+                    key: const ValueKey('map_verification_toggle'),
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: () => setState(() {
+                      _showVerification = !_showVerification;
+                      if (_showVerification) {
+                        _showTemperatures = false;
+                      }
+                    }),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _showVerification
+                                ? Icons.verified
+                                : Icons.verified_outlined,
+                            size: 16,
+                            color: _showVerification
+                                ? theme.colorScheme.primary
+                                : theme.colorScheme.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            'SKILL',
+                            style: theme.textTheme.labelMedium?.copyWith(
+                              fontWeight: FontWeight.bold,
+                              color: _showVerification
                                   ? theme.colorScheme.primary
                                   : theme.colorScheme.onSurfaceVariant,
                             ),
@@ -1109,6 +1235,30 @@ class _StationsScreenState extends State<StationsScreen> {
                   ),
             ),
           ],
+          if (_verificationMetrics.containsKey(station.name)) ...[
+            () {
+              final verif = _verificationMetrics[station.name]!;
+              if (verif.status == StationVerificationStatus.noData) {
+                return const SizedBox.shrink();
+              }
+              return Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  verif.status == StationVerificationStatus.verified
+                      ? 'CRPSS vs Climatology (lead 0): ${verif.badgeText()} (n=${verif.nPairs})'
+                      : 'Verificación: Muestra insuficiente (n=${verif.nPairs} < 10)',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: verif.status == StationVerificationStatus.verified
+                            ? ((verif.crpssVsClimatology ?? 0) >= 0
+                                ? Colors.green.shade700
+                                : Colors.deepOrange.shade700)
+                            : Theme.of(context).colorScheme.outline,
+                        fontWeight: FontWeight.w600,
+                      ),
+                ),
+              );
+            }(),
+          ],
           const SizedBox(height: 12),
           FilledButton(
             onPressed: () {
@@ -1134,6 +1284,82 @@ class _StationsScreenState extends State<StationsScreen> {
       );
     }
     if (mounted) setState(() => _selectedMarkerId = null);
+  }
+
+  Color _badgeBackgroundColor(
+    ThemeData theme,
+    StationVerificationMetric? verif,
+  ) {
+    if (verif == null) {
+      return theme.colorScheme.surface;
+    }
+    switch (verif.status) {
+      case StationVerificationStatus.verified:
+        final crpss = verif.crpssVsClimatology ?? 0;
+        if (crpss >= 0) {
+          return theme.brightness == Brightness.dark
+              ? const Color(0xFF1B3825)
+              : const Color(0xFFE8F5E9);
+        } else {
+          return theme.brightness == Brightness.dark
+              ? const Color(0xFF3E2723)
+              : const Color(0xFFFBE9E7);
+        }
+      case StationVerificationStatus.insufficient:
+      case StationVerificationStatus.noData:
+        return theme.colorScheme.surfaceContainerHighest;
+    }
+  }
+
+  Color _badgeBorderColor(
+    ThemeData theme,
+    bool selected,
+    Color? zoneColor,
+    StationVerificationMetric? verif,
+  ) {
+    if (verif == null) {
+      return selected
+          ? theme.colorScheme.primary
+          : (zoneColor ?? Colors.black87);
+    }
+    if (selected) {
+      return theme.colorScheme.primary;
+    }
+    switch (verif.status) {
+      case StationVerificationStatus.verified:
+        final crpss = verif.crpssVsClimatology ?? 0;
+        return crpss >= 0 ? Colors.green.shade700 : Colors.deepOrange.shade700;
+      case StationVerificationStatus.insufficient:
+        return theme.colorScheme.outline;
+      case StationVerificationStatus.noData:
+        return theme.colorScheme.outlineVariant;
+    }
+  }
+
+  Color? _badgeTextColor(
+    ThemeData theme,
+    StationVerificationMetric? verif,
+  ) {
+    if (verif == null) {
+      return null;
+    }
+    switch (verif.status) {
+      case StationVerificationStatus.verified:
+        final crpss = verif.crpssVsClimatology ?? 0;
+        if (crpss >= 0) {
+          return theme.brightness == Brightness.dark
+              ? const Color(0xFFA5D6A7)
+              : const Color(0xFF1B5E20);
+        } else {
+          return theme.brightness == Brightness.dark
+              ? const Color(0xFFFFAB91)
+              : const Color(0xFFBF360C);
+        }
+      case StationVerificationStatus.insufficient:
+        return theme.colorScheme.onSurfaceVariant;
+      case StationVerificationStatus.noData:
+        return theme.colorScheme.outline;
+    }
   }
 }
 
