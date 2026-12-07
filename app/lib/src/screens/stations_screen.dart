@@ -57,7 +57,7 @@ class _StationsScreenState extends State<StationsScreen> {
   Map<String, StationVerificationMetric> _verificationMetrics = const {};
   String _selectedRegion = 'all';
   bool _showSatellite = false;
-  int _satelliteFallbackDays = 0;
+  int _satelliteCandidateIndex = 0;
   bool _satelliteTilesFailed = false;
 
   PlaceDocument? _places;
@@ -128,7 +128,7 @@ class _StationsScreenState extends State<StationsScreen> {
     final next = !_showSatellite;
     setState(() {
       _showSatellite = next;
-      _satelliteFallbackDays = 0;
+      _satelliteCandidateIndex = 0;
       _satelliteTilesFailed = false;
     });
     try {
@@ -705,31 +705,45 @@ class _StationsScreenState extends State<StationsScreen> {
           ),
           children: [
             if (_showSatellite && !_satelliteTilesFailed)
-              TileLayer(
-                key: ValueKey(
-                  'gibs_tile_layer_${resolveGibsDate(null, _satelliteFallbackDays)}',
-                ),
-                urlTemplate: buildGibsTileUrlTemplate(
-                  extraDaysBack: _satelliteFallbackDays,
-                ),
-                tileProvider: widget.tileProvider ?? NetworkTileProvider(),
-                userAgentPackageName: kPrismaTileUserAgent,
-                maxNativeZoom: kPrismaGibsMaxNativeZoom,
-                maxZoom: 10,
-                errorTileCallback: (tile, error, stackTrace) {
-                  if (!mounted) return;
-                  if (_satelliteFallbackDays < kPrismaGibsMaxFallbackDays) {
-                    setState(() => _satelliteFallbackDays++);
-                  } else if (!_satelliteTilesFailed) {
-                    setState(() => _satelliteTilesFailed = true);
-                  }
-                },
-              )
+              () {
+                final candidateIndex = _satelliteCandidateIndex;
+                final candidate = kPrismaGibsCandidates[candidateIndex];
+                final gibsDate = resolveGibsDate(null, candidate.extraDaysBack);
+                return TileLayer(
+                  key: ValueKey(
+                    'gibs_tile_layer_${candidateIndex}_${candidate.layer}_$gibsDate',
+                  ),
+                  urlTemplate: buildGibsTileUrlTemplate(
+                    extraDaysBack: candidate.extraDaysBack,
+                    layer: candidate.layer,
+                  ),
+                  tileProvider: widget.tileProvider,
+                  userAgentPackageName: kPrismaTileUserAgent,
+                  maxNativeZoom: kPrismaGibsMaxNativeZoom,
+                  maxZoom: 10,
+                  evictErrorTileStrategy: EvictErrorTileStrategy.dispose,
+                  errorTileCallback: (tile, error, stackTrace) {
+                    if (!mounted ||
+                        candidateIndex != _satelliteCandidateIndex ||
+                        _satelliteTilesFailed) {
+                      return;
+                    }
+                    if (candidateIndex + 1 < kPrismaGibsCandidates.length) {
+                      setState(
+                        () => _satelliteCandidateIndex = candidateIndex + 1,
+                      );
+                    } else {
+                      setState(() => _satelliteTilesFailed = true);
+                    }
+                  },
+                );
+              }()
             else
               TileLayer(
                 urlTemplate: kPrismaTileUrlTemplate,
-                tileProvider: widget.tileProvider ?? NetworkTileProvider(),
+                tileProvider: widget.tileProvider,
                 userAgentPackageName: kPrismaTileUserAgent,
+                evictErrorTileStrategy: EvictErrorTileStrategy.dispose,
                 errorTileCallback: (tile, error, stackTrace) {
                   if (!_tilesFailed && mounted) {
                     setState(() => _tilesFailed = true);
@@ -1079,7 +1093,7 @@ class _StationsScreenState extends State<StationsScreen> {
                         Icon(
                           Icons.satellite_alt,
                           size: 16,
-                          color: _showSatellite
+                          color: (_showSatellite && !_satelliteTilesFailed)
                               ? theme.colorScheme.primary
                               : theme.colorScheme.onSurfaceVariant,
                         ),
@@ -1088,7 +1102,7 @@ class _StationsScreenState extends State<StationsScreen> {
                           'SAT',
                           style: theme.textTheme.labelMedium?.copyWith(
                             fontWeight: FontWeight.bold,
-                            color: _showSatellite
+                            color: (_showSatellite && !_satelliteTilesFailed)
                                 ? theme.colorScheme.primary
                                 : theme.colorScheme.onSurfaceVariant,
                           ),

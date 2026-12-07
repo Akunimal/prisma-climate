@@ -63,17 +63,36 @@ void main() {
       expect(
         url,
         'https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/'
-        'VIIRS_SNPP_CorrectedReflectance_TrueColor/default/2026-11-18/'
+        'VIIRS_NOAA20_CorrectedReflectance_TrueColor/default/2026-11-18/'
         'GoogleMapsCompatible_Level9/{z}/{y}/{x}.jpg',
       );
       expect(url.endsWith('/{z}/{y}/{x}.jpg'), isTrue);
     });
 
-    test('respects extraDaysBack in URL template', () {
+    test('respects extraDaysBack and custom layer in URL template', () {
       final noon = DateTime.utc(2026, 11, 19, 12, 0);
-      final url = buildGibsTileUrlTemplate(now: noon, extraDaysBack: 1);
+      final url = buildGibsTileUrlTemplate(
+        now: noon,
+        extraDaysBack: 1,
+        layer: 'VIIRS_NOAA21_CorrectedReflectance_TrueColor',
+      );
 
+      expect(url, contains('/VIIRS_NOAA21_CorrectedReflectance_TrueColor/'));
       expect(url, contains('/default/2026-11-17/'));
+    });
+
+    test('exposes active fallback candidates ordered NOAA20 -> NOAA21 -> MODIS', () {
+      expect(kPrismaGibsLayer, 'VIIRS_NOAA20_CorrectedReflectance_TrueColor');
+      expect(kPrismaGibsCandidates.first.layer, kPrismaGibsLayer);
+      expect(kPrismaGibsCandidates.first.extraDaysBack, 0);
+      expect(
+        kPrismaGibsCandidates.map((c) => c.layer).toSet(),
+        containsAll(<String>[
+          'VIIRS_NOAA20_CorrectedReflectance_TrueColor',
+          'VIIRS_NOAA21_CorrectedReflectance_TrueColor',
+          'MODIS_Aqua_CorrectedReflectance_TrueColor',
+        ]),
+      );
     });
   });
 }

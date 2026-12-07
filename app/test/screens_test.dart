@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -46,6 +47,25 @@ class BlankTileProvider extends TileProvider {
   @override
   ImageProvider getImage(TileCoordinates coordinates, TileLayer options) =>
       MemoryImage(TileProvider.transparentImage);
+}
+
+/// Fails every tile matching [failingSubstring] to exercise parallel tile
+/// fallback without dropping back to OSM prematurely.
+class FailingSubsetTileProvider extends TileProvider {
+  FailingSubsetTileProvider(this.failingSubstring);
+
+  final String failingSubstring;
+  final List<String> requestedTemplates = <String>[];
+
+  @override
+  ImageProvider getImage(TileCoordinates coordinates, TileLayer options) {
+    final tpl = options.urlTemplate ?? '';
+    requestedTemplates.add(tpl);
+    if (tpl.contains(failingSubstring)) {
+      return MemoryImage(Uint8List.fromList(const <int>[1, 2, 3]));
+    }
+    return MemoryImage(TileProvider.transparentImage);
+  }
 }
 
 http.Response ok(String body) => http.Response.bytes(
@@ -381,7 +401,7 @@ void main() {
     expect(gibsTileLayer.urlTemplate, contains('gibs.earthdata.nasa.gov'));
     expect(
       gibsTileLayer.urlTemplate,
-      contains('VIIRS_SNPP_CorrectedReflectance_TrueColor'),
+      contains('VIIRS_NOAA20_CorrectedReflectance_TrueColor'),
     );
     expect(gibsTileLayer.maxNativeZoom, 9);
     expect(gibsTileLayer.maxZoom, 10.0);
@@ -406,6 +426,30 @@ void main() {
     );
     final revertedTileLayer = tester.widget<TileLayer>(find.byType(TileLayer));
     expect(revertedTileLayer.urlTemplate, contains('tile.openstreetmap.org'));
+  });
+
+  testWidgets(
+      'satellite layer survives parallel tile failures on first candidate and falls back to next GIBS candidate',
+      (tester) async {
+    final firstDate = resolveGibsDate();
+    final provider = FailingSubsetTileProvider(firstDate);
+
+    await pumpApp(tester, tileProvider: provider);
+    await tester.tap(find.text(en.stationsViewMap));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('map_satellite_toggle')));
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    // Must still display NASA GIBS on the fallback date rather than dropping back to OSM
+    final activeTileLayer = tester.widget<TileLayer>(find.byType(TileLayer));
+    expect(activeTileLayer.urlTemplate, contains('gibs.earthdata.nasa.gov'));
+    expect(activeTileLayer.urlTemplate, isNot(contains(firstDate)));
+    expect(
+      activeTileLayer.urlTemplate,
+      contains(resolveGibsDate(null, 1)),
+    );
   });
 
   testWidgets('the map shows the user position and its link line',
