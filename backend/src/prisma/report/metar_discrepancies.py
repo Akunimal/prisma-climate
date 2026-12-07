@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Sequence
+import os
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,9 @@ import numpy as np
 import pandas as pd
 
 from ..ingest.base import find_repo_root, load_all_regions
+from ..ingest.metar import aggregate_daily_records
+
+DEFAULT_HF_REPO = "Akunimal/prisma-climate"
 
 TEMP_BIAS_FLAG_C = 3.0
 CORRELATION_FLAG = 0.90
@@ -362,6 +366,86 @@ def write_metar_discrepancy_reports(
     return [csv_path, json_path, md_path]
 
 
+def load_metar_from_hf(
+    stations: Sequence[dict[str, Any]],
+    *,
+    out_path: Path | None = None,
+    repo: str = DEFAULT_HF_REPO,
+    list_files: Callable[[], Sequence[str]] | None = None,
+    download: Callable[[str, str], Path] | None = None,
+) -> pd.DataFrame:
+    """Consolidate daily METAR t2m_max/t2m_min from HF regional station archives."""
+    if list_files is None:
+        os.environ.pop("HF_TOKEN", None)
+        from huggingface_hub import list_repo_files
+
+        listing = list(list_repo_files(repo, repo_type="dataset", token=False))
+    else:
+        listing = list(list_files())
+
+    if download is None:
+        os.environ.pop("HF_TOKEN", None)
+        from huggingface_hub import hf_hub_download
+
+        def _fetch(repo_id: str, repo_path: str) -> Path:
+            return Path(hf_hub_download(repo_id, repo_path, repo_type="dataset", token=False))
+
+        fetch_file = _fetch
+    else:
+        fetch_file = download
+
+    regional_paths = sorted(
+        p
+        for p in listing
+        if len(p.replace("\\", "/").split("/")) == 5
+        and p.replace("\\", "/").startswith("observations/metar/")
+        and p.endswith(".parquet")
+    )
+    by_id = {str(st["id"]): st for st in stations if "id" in st}
+    daily_rows: list[dict[str, Any]] = []
+    for rel_path in regional_paths:
+        df = pd.read_parquet(fetch_file(repo, rel_path))
+        if df.empty or "station_id" not in df.columns:
+            continue
+        station_id = str(df["station_id"].iloc[0])
+        station = by_id.get(station_id)
+        if station is None:
+            continue
+        reports = [
+            {
+                "icaoId": str(row.icao),
+                "obsTime": int(row.obs_epoch),
+                "rawOb": row.raw_metar,
+                "temp": row.temperature_c,
+                "precip": row.precip_mm,
+            }
+            for row in df.itertuples(index=False)
+        ]
+        daily_rows.extend(
+            aggregate_daily_records(reports, station, day_convention="local_calendar")
+        )
+
+    if not daily_rows:
+        out_df = pd.DataFrame(
+            columns=["location", "lat", "lon", "time", "quality_flag", "variable", "value"]
+        )
+    else:
+        out_df = pd.DataFrame.from_records(daily_rows)
+        out_df = out_df.loc[out_df["variable"].isin(["t2m_max", "t2m_min"])].copy()
+        out_df["time"] = pd.to_datetime(out_df["time"]).dt.normalize()
+        out_df = (
+            out_df.drop_duplicates(subset=["location", "variable", "time"], keep="last")
+            .sort_values(["location", "variable", "time"])
+            .reset_index(drop=True)
+        )
+
+    if out_path is not None:
+        out_file = Path(out_path)
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_df.to_parquet(out_file, index=False)
+    return out_df
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=None, help="repository root path")
@@ -383,6 +467,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="path to local ERA5 parquet file",
     )
+    parser.add_argument(
+        "--from-hf",
+        action="store_true",
+        default=False,
+        help="consolidate regional METAR archives from public HF dataset first",
+    )
     args = parser.parse_args(argv)
 
     root = args.root if args.root else find_repo_root()
@@ -396,6 +486,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     era5_path = args.era5_file or (root / "data" / "raw" / "openmeteo-era5.parquet")
 
+    if args.from_hf:
+        load_metar_from_hf(stations, out_path=metar_path)
+
     if not metar_path.is_file() or not era5_path.is_file():
         print(
             f"notice: metar ({metar_path}) or era5 ({era5_path}) file absent on disk; "
@@ -408,7 +501,21 @@ def main(argv: list[str] | None = None) -> int:
 
     table = compare_metar_era5(metar_df, era5_df, stations=stations)
     summary = summarize_discrepancies(table)
-    written = write_metar_discrepancy_reports(table, summary, out_dir)
+
+    m_times = pd.to_datetime(metar_df["time"]).dt.normalize()
+    era5_matched = era5_df.loc[era5_df["location"].isin(metar_df["location"]), "time"]
+    e_times = pd.to_datetime(era5_matched).dt.normalize()
+    overlap = sorted(set(m_times) & set(e_times))
+    period_start = overlap[0].strftime("%Y-%m-%d") if overlap else None
+    period_end = overlap[-1].strftime("%Y-%m-%d") if overlap else None
+
+    written = write_metar_discrepancy_reports(
+        table,
+        summary,
+        out_dir,
+        period_start=period_start,
+        period_end=period_end,
+    )
     print(f"wrote {len(written)} files under {out_dir}")
     return 0
 

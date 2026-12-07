@@ -330,15 +330,16 @@ def fetch_chunk_with_retry(
         "start_date": chunk.start_date,
         "end_date": chunk.end_date,
         "daily": ",".join(VARIABLES_MAP),
-        "timezone": "UTC",
+        "timezone": [str(st.get("timezone", "UTC")) for st in chunk.stations],
         "temperature_unit": "celsius",
         "models": "era5",
     }
 
-    # If single station, pass single floats to adhere to standard API conventions
+    # If single station, pass single scalar parameters to adhere to standard API conventions
     if len(chunk.stations) == 1:
         params["latitude"] = chunk.stations[0]["lat"]
         params["longitude"] = chunk.stations[0]["lon"]
+        params["timezone"] = str(chunk.stations[0].get("timezone", "UTC"))
 
     def _default_get(url: str, p: dict[str, Any]) -> Any:
         resp = requests.get(url, params=p, timeout=120)

@@ -275,3 +275,80 @@ def test_write_metar_discrepancy_reports_deterministic(tmp_path: Path) -> None:
     assert "# METAR vs ERA5 Observational Discrepancy Report" in md_text
     assert "Tokyo Haneda" in md_text
     assert "London Heathrow" in md_text
+
+
+def test_load_metar_from_hf_aggregates_regional_parquets_and_reports_period(
+    tmp_path: Path,
+) -> None:
+    from prisma.report.metar_discrepancies import load_metar_from_hf
+
+    stations = [
+        {
+            "id": "tokyo_haneda",
+            "name": "Tokyo Haneda",
+            "icao": "RJTT",
+            "region": "asia",
+            "lat": 35.55,
+            "lon": 139.78,
+            "timezone": "Asia/Tokyo",
+        }
+    ]
+    # Build 24 hourly reports for 2026-11-20 Asia/Tokyo (+09:00) -> 2026-11-19T15Z..2026-11-20T14Z
+    base_utc = pd.Timestamp("2026-11-19T15:00:00Z")
+    raw_rows = []
+    for h in range(24):
+        ts = base_utc + pd.Timedelta(hours=h)
+        raw_rows.append(
+            {
+                "station_id": "tokyo_haneda",
+                "icao": "RJTT",
+                "region": "asia",
+                "obs_time_utc": ts.isoformat().replace("+00:00", "Z"),
+                "obs_epoch": int(ts.timestamp()),
+                "temperature_c": 10.0 + h * 0.5,
+                "precip_mm": 0.0,
+                "raw_metar": "",
+                "source": "noaa_awc_metar",
+                "retrieved_at_utc": ts.isoformat().replace("+00:00", "Z"),
+            }
+        )
+    hf_rel = "observations/metar/asia/2026/tokyo_haneda.parquet"
+    hf_local = tmp_path / "hf" / hf_rel
+    hf_local.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(raw_rows).to_parquet(hf_local, index=False)
+
+    out_parquet = tmp_path / "metar-global.parquet"
+    metar_df = load_metar_from_hf(
+        stations,
+        out_path=out_parquet,
+        list_files=lambda: [hf_rel, "observations/metar/2026-11-20.parquet", "README.md"],
+        download=lambda _repo, p: tmp_path / "hf" / p,
+    )
+    assert out_parquet.is_file()
+    assert set(metar_df["variable"]) == {"t2m_max", "t2m_min"}
+    tmax = metar_df.loc[metar_df["variable"].eq("t2m_max")].iloc[0]
+    assert pd.Timestamp(tmax["time"]).strftime("%Y-%m-%d") == "2026-11-20"
+    assert tmax["value"] == pytest.approx(21.5)
+    assert tmax["quality_flag"] == "ok"
+
+    era5_df = pd.DataFrame(
+        [
+            {
+                "location": "Tokyo Haneda",
+                "variable": "t2m_max",
+                "time": pd.Timestamp("2026-11-20"),
+                "value": 18.5,
+                "quality_flag": "ok",
+            },
+            {
+                "location": "Tokyo Haneda",
+                "variable": "t2m_min",
+                "time": pd.Timestamp("2026-11-20"),
+                "value": 9.5,
+                "quality_flag": "ok",
+            },
+        ]
+    )
+    table = compare_metar_era5(metar_df, era5_df, stations=stations)
+    assert len(table) == 2
+    assert table.loc[table["variable"].eq("t2m_max"), "bias"].iloc[0] == pytest.approx(3.0)

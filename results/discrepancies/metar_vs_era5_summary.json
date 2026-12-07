@@ -1,0 +1,144 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-12-07T11:02:33.473181Z",
+  "total_pairs": 2880,
+  "n_stations": 112,
+  "n_flagged": 69,
+  "mean_bias": 0.001,
+  "mean_mae": 1.164,
+  "mean_rmse": 1.381,
+  "regions": {
+    "africa": {
+      "n_stations": 14,
+      "n_flagged": 13,
+      "mean_bias": 0.196,
+      "mean_mae": 1.107,
+      "mean_rmse": 1.28,
+      "flagged_stations": [
+        "Accra Kotoka International",
+        "Addis Ababa Bole International",
+        "Algiers Houari Boumediene",
+        "Antananarivo Ivato International",
+        "Cairo International",
+        "Cape Town International",
+        "Dar es Salaam Julius Nyerere",
+        "Johannesburg O. R. Tambo",
+        "Lagos Murtala Muhammed",
+        "Mauritius Sir Seewoosagur Ramgoolam",
+        "Nairobi Jomo Kenyatta International",
+        "Niamey Diori Hamani International",
+        "Tunis Carthage International"
+      ]
+    },
+    "asia": {
+      "n_stations": 18,
+      "n_flagged": 12,
+      "mean_bias": 0.237,
+      "mean_mae": 1.177,
+      "mean_rmse": 1.375,
+      "flagged_stations": [
+        "Almaty International",
+        "Bangkok Suvarnabhumi",
+        "Delhi Indira Gandhi International",
+        "Ho Chi Minh City Tan Son Nhat",
+        "Jakarta Soekarno-Hatta International",
+        "Karachi Jinnah International",
+        "Kuala Lumpur International",
+        "Manila Ninoy Aquino International",
+        "Mumbai Chhatrapati Shivaji Maharaj",
+        "Singapore Changi",
+        "Tokyo Haneda",
+        "Yakutsk Airport"
+      ]
+    },
+    "europe": {
+      "n_stations": 18,
+      "n_flagged": 2,
+      "mean_bias": -0.321,
+      "mean_mae": 0.873,
+      "mean_rmse": 1.073,
+      "flagged_stations": [
+        "Lisbon Humberto Delgado",
+        "Tromsø Langnes"
+      ]
+    },
+    "middle_east": {
+      "n_stations": 12,
+      "n_flagged": 9,
+      "mean_bias": -0.495,
+      "mean_mae": 1.242,
+      "mean_rmse": 1.448,
+      "flagged_stations": [
+        "Amman Queen Alia International",
+        "Bahrain International",
+        "Damascus International",
+        "Doha Hamad International",
+        "Dubai International",
+        "Jeddah King Abdulaziz International",
+        "Muscat International",
+        "Riyadh King Khalid International",
+        "Tel Aviv Ben Gurion"
+      ]
+    },
+    "north_america": {
+      "n_stations": 18,
+      "n_flagged": 8,
+      "mean_bias": -0.047,
+      "mean_mae": 1.251,
+      "mean_rmse": 1.494,
+      "flagged_stations": [
+        "Anchorage Ted Stevens",
+        "Calgary International",
+        "Cancún International",
+        "Guadalajara International",
+        "Mexico City Benito Juárez",
+        "Phoenix Sky Harbor",
+        "Seattle-Tacoma International",
+        "Vancouver International"
+      ]
+    },
+    "oceania": {
+      "n_stations": 15,
+      "n_flagged": 11,
+      "mean_bias": 0.248,
+      "mean_mae": 1.283,
+      "mean_rmse": 1.517,
+      "flagged_stations": [
+        "Adelaide Airport",
+        "Auckland Airport",
+        "Brisbane Airport",
+        "Cairns Airport",
+        "Christchurch International",
+        "Darwin International",
+        "Hobart Airport",
+        "Nadi International",
+        "Sydney Kingsford Smith",
+        "Tahiti Faa'a International",
+        "Wellington International"
+      ]
+    },
+    "south_america": {
+      "n_stations": 17,
+      "n_flagged": 14,
+      "mean_bias": 0.114,
+      "mean_mae": 1.251,
+      "mean_rmse": 1.507,
+      "flagged_stations": [
+        "Asunción Silvio Pettirossi",
+        "Bariloche Aeropuerto",
+        "Bogotá El Dorado",
+        "Brasília Pres. Juscelino Kubitschek",
+        "Buenos Aires Aeroparque",
+        "Cusco Alejandro Velasco Astete",
+        "La Paz El Alto",
+        "Lima Jorge Chávez",
+        "Manaus Eduardo Gomes",
+        "Montevideo Carrasco",
+        "Punta Arenas Carlos Ibáñez",
+        "Quito Mariscal Sucre",
+        "Santa Cruz Viru Viru",
+        "Santiago Pudahuel"
+      ]
+    }
+  }
+}

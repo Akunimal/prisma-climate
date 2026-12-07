@@ -361,3 +361,50 @@ def test_cli_dry_run_zero_network_calls(tmp_path: Path) -> None:
     assert plan["station_count"] == 113
     assert plan["scope"] == "global"
     assert plan["chunk_count"] > 0
+
+
+def test_fetch_chunk_uses_station_local_timezones() -> None:
+    st1 = {**_make_dummy_station(1), "timezone": "Asia/Tokyo"}
+    st2 = {**_make_dummy_station(2), "timezone": "America/Los_Angeles"}
+    chunk = Era5Chunk(
+        chunk_id="tz_chunk",
+        stations=(st1, st2),
+        start_date="2026-11-20",
+        end_date="2026-11-21",
+    )
+    captured: list[dict[str, Any]] = []
+
+    def mock_getter(url: str, params: dict[str, Any]) -> Any:
+        captured.append(dict(params))
+        return [
+            {
+                "daily": {
+                    "time": ["2026-11-20"],
+                    "temperature_2m_max": [15.0],
+                    "temperature_2m_min": [8.0],
+                    "precipitation_sum": [0.0],
+                }
+            },
+            {
+                "daily": {
+                    "time": ["2026-11-20"],
+                    "temperature_2m_max": [20.0],
+                    "temperature_2m_min": [12.0],
+                    "precipitation_sum": [0.0],
+                }
+            },
+        ]
+
+    fetch_chunk_with_retry(chunk, http_get=mock_getter, max_retries=1)
+    assert len(captured) == 1
+    assert captured[0]["timezone"] == ["Asia/Tokyo", "America/Los_Angeles"]
+
+    # Single station passes single string timezone
+    single_chunk = Era5Chunk(
+        chunk_id="tz_single",
+        stations=(st1,),
+        start_date="2026-11-20",
+        end_date="2026-11-21",
+    )
+    fetch_chunk_with_retry(single_chunk, http_get=mock_getter, max_retries=1)
+    assert captured[1]["timezone"] == "Asia/Tokyo"
