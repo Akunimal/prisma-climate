@@ -51,8 +51,9 @@ the Pages workflow; the workflow only copies them into the deploy tree.
 
 | file | meaning |
 |---|---|
-| `places/index.json` | registry: `schema_version`, `sources`, and `regions` keyed by the region id from `configs/regions/` (for example `argentina`), each with `file`, `country`, `source` and `place_count` |
+| `places/index.json` | registry: `schema_version`, `sources`, and `regions` keyed by the region id from `configs/regions/` (`argentina`, `the_americas`, `global`), each with `file`, `country`, `source` and `place_count` |
 | `places/ar.json` | the Argentina gazetteer (14,888 populated places, 1.3 MiB minified) |
+| `places/global.json` | global gazetteer (`23,179` places, `2.03 MiB` minified): merges all `14,888` places from `places/ar.json` with worldwide GeoNames `cities15000` non-Argentina cities at `--min-population 75000` (`admin1` formatted `<Division>, <CC>` or `<CC>`) |
 
 Country file fields: `schema_version`, `country`, `source`, `attribution`,
 `attribution_url`, `licence`, `licence_url`, `place_count`, and `places`. Each
@@ -74,8 +75,9 @@ python scripts/build_places.py
 ```
 
 The default keeps every populated place, which is under the 2 MB phone budget
-for Argentina. A larger country dump can pass `--min-population <n>`; the
-threshold must be recorded in this section. The dump is cached under
+for Argentina. A larger or global dump passes `--min-population <n>`:
+`places/global.json` uses GeoNames `cities15000` with `--country WORLD --region-id global --min-population 75000 --merge-base data/places/ar.json --exclude-country AR --out-name global.json`
+(`23,179` places, `2.03 MiB` minified). All dumps are cached under
 `data/cache/geonames/` (gitignored). Adding a country means running the script
 with `--country` and a `--region-id` from `configs/regions/`: the app reads the
 registry, so no code change is required.

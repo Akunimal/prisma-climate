@@ -45,7 +45,7 @@ Per-region status in [`configs/sources.yaml`](../configs/sources.yaml) following
 
 **Next milestone per region:** The next milestone per region is accumulating enough forecast and observation archive history (weeks to months) to even attempt a hindcast or calibration, not running one now. Zero days of historical METAR observation history were previously accumulated (daily archive collection is starting now) and forecast archive history covers 2 days or fewer (global multi-region ingest began 2026-11-18). No hindcast, calibration, or skill verification exists for any region outside Argentina. Details in [`docs/design/GLOBAL_VERIFICATION_PLAN.md`](design/GLOBAL_VERIFICATION_PLAN.md).
 
-Completed / Unlocked: operational leaderboard numbers (achieved 15-issue-date gate on 2026-11-25; 18 archived issue dates as of 2026-11-28, with 285,114 paired member forecasts evaluated against ground-truth station observations under v0.3.0). Static export contract (`data/leaderboard.json`), live UI verification card, and automatic leaderboard generation are fully operational. There is **no API server this phase** (owner decision 2026-11-15: static data on Pages) — the FastAPI code exists and its endpoints are tested, but it is not deployed. A read-only Flutter **web** app exists (Stations, Forecast, Skill, About / Status, station map, place search and GPS, source comparator); there is **no Android build**; see README.
+Completed / Unlocked: operational leaderboard numbers (achieved 15-issue-date gate on 2026-11-25; 27+ archived issue dates as of 2026-12-07). Operational verification now covers the full reconciled 132-station global network (`131` stations publishing `8,352` leaderboard cells from `3,709,024` paired member rows under `EVALUATION_PROTOCOL.md` amendment `2026-12-07`; `Port Moresby Jacksons International` / `AYPY` remains honestly unverified because NOAA AWC METAR reports only 1–3 hours/day, below the 18-hour QC minimum). Static export contract (`data/leaderboard.json`), live UI verification card, and automatic leaderboard generation are fully operational. There is **no API server this phase** (owner decision 2026-11-15: static data on Pages) — the FastAPI code exists and its endpoints are tested, but it is not deployed. A read-only Flutter **web** app exists (Stations, Forecast, Skill, About / Status, station map, place search and GPS, source comparator); there is **no Android build**; see README.
 
 ## Phase 1 checklist
 
@@ -55,7 +55,7 @@ Completed / Unlocked: operational leaderboard numbers (achieved 15-issue-date ga
 - [x] SMN leg of the discrepancy report (regtemp capture via catalogue NRO; connector not required — the leg reads the gitignored capture only).
 - [x] Verification metrics (CRPS, Brier, reliability) per `EVALUATION_PROTOCOL.md` (code + tests; no numbers published yet).
 - [x] Leaderboard generated into `results/` by script — officially unlocked on 2026-11-25 after reaching 15 archived issue dates (protocol amendment 2026-11-11; published in `results/verification/leaderboard.csv` and `data/leaderboard.json`).
-- [ ] 30 consecutive days of unattended daily ingest. Counted from the first day whose canonical archive is produced by a scheduled run with no human dispatch; 2026-11-11 and 2026-11-12 were archived by manual dispatch and do not count (earliest day 1: 2026-11-13; currently 16 consecutive scheduled days as of 2026-11-28, 18 total archived issue dates).
+- [ ] 30 consecutive days of unattended daily ingest. Counted from the first day whose canonical archive is produced by a scheduled run with no human dispatch; 2026-11-11 and 2026-11-12 were archived by manual dispatch and do not count (earliest day 1: 2026-11-13; currently 25 consecutive days as of 2026-12-07 with `0` missing dates in `results/ingest_status.json`, 27 total archived issue dates; 5 days remaining until 2026-12-12).
 
 ## Phase 2 checklist
 
@@ -85,8 +85,10 @@ Completed / Unlocked: operational leaderboard numbers (achieved 15-issue-date ga
   forecast. No interpolation, no runtime geocoding, no storage of location.
 - Design note: [`docs/design/LOCATION_SEARCH.md`](design/LOCATION_SEARCH.md) — acceptance
   checklist checked, with the verification status recorded there.
-- Shipped: a committed GeoNames gazetteer for Argentina (`data/places/ar.json`,
-  14,888 places, 1.3 MiB, built by `scripts/build_places.py`), lazily loaded on the
+- Shipped: committed GeoNames gazetteers (`data/places/ar.json`,
+  14,888 places, 1.3 MiB; plus `data/places/global.json`, 23,179 places, 2.03 MiB
+  merging `ar.json` with worldwide `cities15000` cities `>= 75,000` pop for global
+  mode, built by `scripts/build_places.py`), lazily loaded on the
   first non-empty query; grouped station/place results with accent-insensitive
   exact → prefix → substring ranking; each place card shows its nearest station,
   the distance and a >100 km warning, and opens that station's forecast; "Use my
@@ -116,13 +118,14 @@ Completed / Unlocked: operational leaderboard numbers (achieved 15-issue-date ga
    - [x] **Static skill export to Pages:** Publish validated hindcast results (`skill.json`) so the Skill screen displays active CRPSS scores while operational verification remains protected under the 15-issue-date gate.
    - [x] **Forecast values on map:** Display compact temperature badges ($T_{max}$/$T_{min}$) directly on station markers with toggle button.
    - [x] **Climatological normal range:** Render normal historical reference range/band on the forecast chart (`band_chart.dart`) with adaptive M3 contrast and localized legends.
-   - [x] **NASA GIBS NRT satellite layer:** Real-time global satellite imagery layer (VIIRS SNPP TrueColor) with automated deterministic UTC logic, 30-hour safety offset, floating map toggle, and dynamic attribution.
+   - [x] **NASA GIBS NRT satellite layer:** Real-time global satellite imagery layer (`VIIRS_NOAA20_CorrectedReflectance_TrueColor`, with ordered fallback to `VIIRS_NOAA21_CorrectedReflectance_TrueColor` and `MODIS_Aqua_CorrectedReflectance_TrueColor` after `VIIRS_SNPP` stopped updating in GIBS on `2026-11-02`), automated deterministic UTC logic, 30-hour safety offset, floating map toggle, and dynamic attribution.
 
 2. **Stage 2 · Operational Verification Gate (Completed 2026-11-25 at $\ge 15$ issue dates, v0.3.0)**
    - [x] Accumulate 15 issue dates in the automated archive (gate officially unlocked on 2026-11-25; 18 archived dates as of 2026-11-28).
    - **Horizon 1 · Automatic Verification Pre-Wiring (Completed 2026-11-23, commit `f2ac65b`):** Operational leaderboard static export contract (`data/leaderboard.json`), locked UI progress indicator, E2E gate unlock drill, and automatic verification pre-wiring in `scripts/export_site_data.py` fully verified offline. Upon reaching 15 dates, `site.yml` automatically executes the verification pipeline in site export to generate `results/verification/leaderboard.csv` and auto-unlock the published UI leaderboard table with zero manual intervention.
    - **Horizon 2 · METAR vs ERA5 Observational Diagnostics (Completed 2026-11-24, commit `4b9c522`):** Implemented standalone diagnostic module `backend/src/prisma/report/metar_discrepancies.py` and 6 offline tests in `backend/tests/test_metar_discrepancies.py`. Reconciled 132-station active network (19 SMN Argentina + 113 METAR global). Computes station-level bias (METAR − ERA5), MAE, RMSE, Pearson correlation, p95 differences, automated quality flags ($|bias| \ge 3.0^\circ\text{C}$, $corr < 0.90$, $n_{days} < 5$), regional/global aggregation, and structured Markdown report (`results/discrepancies/metar_vs_era5.md`) with physical meteorological commentary. Global ERA5 baseline acquisition for the 113 global stations is scheduled for post-Day 15 batch ingest to prevent API rate competition during the operational ingest window.
    - [x] **Visualise station verification metrics directly on the interactive map (Completed 2026-11-28):** Implemented interactive verification skill badges on the map in `app/lib/src/screens/stations_screen.dart` backed by pure selector helper `app/lib/src/station_verification.dart`. Consumes static contract `data/leaderboard.json` via `loadLeaderboard()`; displays canonical slice CRPSS vs Climatology badges with mutually exclusive floating map controls (None / °C / SKILL), M3 light/dark adapted color coding, station card detail with sample size $n_{pairs}$, and explicit neutral indicators for insufficient samples ($n < 10$) and unverified stations without numeric fabrication or spatial interpolation. Verified with 128/128 passing Flutter tests.
+   - [x] **Global METAR verification & ERA5 discrepancy diagnostics (Completed 2026-12-07):** Published global `baselines/openmeteo-era5-global.parquet` (`2018-01-01..2026-12-01` for 132 stations; `1996-01-01..2017-12-31` queued for remaining daily Open-Meteo quota batches) and `results/discrepancies/metar_vs_era5.md`. Extended `prisma.verify.run` and `leaderboard.json` to score all qualifying global METAR stations (`quality_flag == "ok"`) with per-station IANA timezone persistence and explicit unadjusted ERA5 (`mean_diff = 0.0`) disclosure (`131` stations verified; `AYPY` omitted honestly due to `< 18` hourly obs/day).
 
 3. **Stage 3 · Progressive National Connectors (Medium term)**
    - Progressively integrate open-data national services per continent (South America: INMET, DMC; Europe: DWD, AEMET) to complement the global METAR bridge.
@@ -164,7 +167,7 @@ Completed / Unlocked: operational leaderboard numbers (achieved 15-issue-date ga
   - **Progressive national connectors:** Direct station network connectors (NOAA NCEI ISD/GHCN, Environment and Climate Change Canada, CONAGUA/SMN Mexico) to be evaluated and added progressively.
 
 - [x] Regional definition for North America (`configs/regions/north_america.yaml` with 18 representative stations across US, Canada, and Mexico).
-- [x] METAR North America connector (`metar-north-america`) staged as `ready_for_review` in `configs/sources.yaml`.
+- [x] METAR North America connector (`metar-north-america`) promoted to `active` in `configs/sources.yaml`.
 - [ ] National station network connectors (NOAA, ECCC, SMN Mexico).
 
 ## Global planetary expansion (v0.2.0)
@@ -186,6 +189,6 @@ Completed / Unlocked: operational leaderboard numbers (achieved 15-issue-date ga
   - `configs/regions/oceania.yaml` (16 stations across Cfb, Csa, BWh, Af; 16 vetted).
   - `configs/regions/middle_east.yaml` (12 vetted stations across BWh, Csa, BSk; OKBK, OLBA, OIIE, OISS pruned).
 - [x] Global multi-region loader (`load_all_regions` in `backend/src/prisma/ingest/base.py`) unifying vetted stations globally.
-- [x] METAR global connector suite (`backend/src/prisma/ingest/metar.py`) and sources registry (`configs/sources.yaml`, staged as `ready_for_review`).
+- [x] METAR global connector suite (`backend/src/prisma/ingest/metar.py`) and sources registry (`configs/sources.yaml`, active globally across 7 METAR regions).
 - [x] Interactive map support for planetary bounds and antimeridian crossing in `app/lib/src/station_bounds.dart`.
 - [ ] National meteorological service connectors (progressively added per continent).

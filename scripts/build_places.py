@@ -62,11 +62,16 @@ def download(url: str, cache_dir: Path) -> Path:
     return path
 
 
+def _dump_stem(country: str) -> str:
+    return "cities15000" if country.upper() == "WORLD" else country.upper()
+
+
 def read_country_rows(archive_path: Path, country: str) -> Iterator[list[str]]:
-    """Yield tab-separated rows of ``<country>.txt`` from the dump ZIP."""
+    """Yield tab-separated rows of ``<country>.txt`` (or ``cities15000.txt``) from the ZIP."""
+    member = f"{_dump_stem(country)}.txt"
     with (
         zipfile.ZipFile(archive_path) as archive,
-        archive.open(f"{country}.txt") as handle,
+        archive.open(member) as handle,
         io.TextIOWrapper(handle, encoding="utf-8") as text,
     ):
         for line in text:
@@ -87,11 +92,18 @@ def place_records(
     rows: Iterable[list[str]],
     admin1: dict[str, str],
     min_population: int,
+    *,
+    include_country_suffix: bool = False,
+    exclude_countries: set[str] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Yield normalised populated places, sorted and de-duplicated by the caller."""
+    excluded = {c.upper() for c in exclude_countries} if exclude_countries else set()
     seen: set[tuple[str, str, float, float]] = set()
     for fields in rows:
         if len(fields) < 15 or fields[6] != "P":
+            continue
+        country_code = fields[8].strip().upper()
+        if excluded and country_code in excluded:
             continue
         name = fields[1].strip()
         if not name:
@@ -108,7 +120,13 @@ def place_records(
         except ValueError:
             continue
         admin_code = fields[10].strip()
-        province = admin1.get(f"{fields[8]}.{admin_code}", admin_code)
+        if include_country_suffix:
+            raw_prov = admin1.get(f"{country_code}.{admin_code}", "")
+            province = (
+                f"{raw_prov}, {country_code}" if raw_prov else country_code
+            )
+        else:
+            province = admin1.get(f"{country_code}.{admin_code}", admin_code)
         key = (name, province, lat, lon)
         if key in seen:
             continue
@@ -141,21 +159,46 @@ def build_gazetteer(
     out_dir: Path | None = None,
     dump_path: Path | None = None,
     admin1_path: Path | None = None,
+    merge_base: Path | None = None,
+    exclude_countries: set[str] | None = None,
+    out_name: str | None = None,
 ) -> list[Path]:
-    """Write the country file and update the registry; return written paths."""
+    """Write the country/global file and update the registry; return written paths."""
     out = Path(out_dir) if out_dir is not None else Path("data") / "places"
     cache = Path(cache_dir) if cache_dir is not None else Path("data") / "cache" / "geonames"
     country = country.upper()
     if dump_path is None:
-        dump_path = download(DUMP_URL.format(country=country), cache)
+        dump_path = download(DUMP_URL.format(country=_dump_stem(country)), cache)
     if admin1_path is None:
         admin1_path = download(ADMIN1_URL, cache)
 
     admin1 = load_admin1(Path(admin1_path))
-    places = sorted(
-        place_records(read_country_rows(Path(dump_path), country), admin1, min_population),
-        key=sort_key,
+    raw_places: list[dict[str, Any]] = []
+    if merge_base is not None:
+        base_doc = _read_json(Path(merge_base))
+        raw_places.extend(base_doc.get("places", []))
+    raw_places.extend(
+        place_records(
+            read_country_rows(Path(dump_path), country),
+            admin1,
+            min_population,
+            include_country_suffix=(country == "WORLD"),
+            exclude_countries=exclude_countries,
+        )
     )
+    deduped: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, float, float]] = set()
+    for place in raw_places:
+        key = (
+            str(place["name"]),
+            str(place["admin1"]),
+            float(place["lat"]),
+            float(place["lon"]),
+        )
+        if key not in seen_keys:
+            seen_keys.add(key)
+            deduped.append(place)
+    places = sorted(deduped, key=sort_key)
     if len(places) > MAX_PLACES:
         raise ValueError(
             f"{country}: {len(places)} places exceeds MAX_PLACES={MAX_PLACES}; "
@@ -163,7 +206,7 @@ def build_gazetteer(
         )
 
     out.mkdir(parents=True, exist_ok=True)
-    filename = f"{country.lower()}.json"
+    filename = out_name if out_name else f"{country.lower()}.json"
     country_document = {
         "schema_version": SCHEMA_VERSION,
         "country": country,
@@ -233,6 +276,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--admin1", type=Path, default=None, help="use a local admin1CodesASCII.txt"
     )
+    parser.add_argument(
+        "--merge-base",
+        type=Path,
+        default=None,
+        help="optional existing place JSON (e.g. data/places/ar.json) to preserve",
+    )
+    parser.add_argument(
+        "--exclude-country",
+        action="append",
+        default=[],
+        help="ISO country code to skip in the dump (repeatable, useful with --merge-base)",
+    )
+    parser.add_argument(
+        "--out-name",
+        default=None,
+        help="output JSON filename under --out-dir (default: <country>.json)",
+    )
     args = parser.parse_args(argv)
 
     written = build_gazetteer(
@@ -243,6 +303,9 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=args.out_dir,
         dump_path=args.dump,
         admin1_path=args.admin1,
+        merge_base=args.merge_base,
+        exclude_countries=set(args.exclude_country) if args.exclude_country else None,
+        out_name=args.out_name,
     )
     for path in written:
         size = path.stat().st_size

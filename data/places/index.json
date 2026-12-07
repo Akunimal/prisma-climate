@@ -22,10 +22,10 @@
       "place_count": 14888
     },
     "global": {
-      "file": "ar.json",
-      "country": "AR",
+      "file": "global.json",
+      "country": "WORLD",
       "source": "geonames",
-      "place_count": 14888
+      "place_count": 23179
     }
   }
 }
