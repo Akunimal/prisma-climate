@@ -60,6 +60,19 @@ def test_crps_rejects_empty_and_nonfinite() -> None:
         crps_ensemble([1.0], math.nan)
 
 
+def test_crps_ensemble_matches_naive_pairwise_on_unsorted_samples() -> None:
+    import numpy as np
+
+    rng = np.random.default_rng(42)
+    samples = rng.normal(loc=12.5, scale=4.2, size=250)
+    samples[0] = samples[50]  # duplicate value
+    obs = 14.3
+    naive = float(np.mean(np.abs(samples - obs))) - 0.5 * float(
+        np.mean(np.abs(samples[:, None] - samples[None, :]))
+    )
+    assert crps_ensemble(samples, obs) == pytest.approx(naive, abs=1e-12)
+
+
 def test_crpss_known_value() -> None:
     # 1 - 0.8 / 1.0 = 0.2
     assert crpss([0.8, 0.8], [1.0, 1.0]) == pytest.approx(0.2)

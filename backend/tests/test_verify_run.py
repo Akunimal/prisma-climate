@@ -1074,3 +1074,111 @@ def test_run_above_gate_end_to_end_on_synthetic_archive(
     assert "36 value pair(s), 18 differing" in markdown
     assert "3.000 degC" in markdown
     assert "2026-11-14" in markdown
+
+
+def test_run_above_gate_falls_back_to_region_resolution_when_catalogue_missing(
+    tmp_path: Path,
+) -> None:
+    root, list_files, download = _e2e_workspace(tmp_path)
+    (root / "data" / "smn_probe" / "estaciones" / "estaciones_smn.txt").unlink()
+    resolution_dir = root / "results" / "regtemp_names"
+    resolution_dir.mkdir(parents=True, exist_ok=True)
+    (resolution_dir / "region_resolution.csv").write_text(
+        "location,smn_nro,smn_name,catalogue_name,regtemp_name,days,status\n"
+        f"Alfa,87007,{E2E_STATION},{E2E_STATION},{E2E_STATION},365,resolved\n",
+        encoding="utf-8",
+    )
+
+    code = run_above_gate(
+        GATE_ISSUE_DATES, list_files=list_files, download=download, root=root
+    )
+    assert code == 0
+
+    board = pd.read_csv(root / "results" / "verification" / "leaderboard.csv")
+    gfs_lead1 = board.loc[
+        board["model"].eq("gfs_seamless") & board["lead_day"].eq(1)
+    ].iloc[0]
+    assert gfs_lead1["n_pairs"] == 15
+    assert gfs_lead1["crps_raw"] == pytest.approx(1.0)
+    assert gfs_lead1["crpss_vs_climatology"] == pytest.approx(0.5)
+
+
+def test_run_above_gate_fetches_era5_when_parquet_missing(tmp_path: Path) -> None:
+    root, list_files, download = _e2e_workspace(tmp_path)
+    era5_path = root / "data" / "raw" / "openmeteo-era5.parquet"
+    era5_path.unlink()
+
+    called: list[tuple[str, str]] = []
+
+    def fake_fetch_era5(
+        region: dict[str, object], target_path: Path, start: str, end: str
+    ) -> Path:
+        called.append((start, end))
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(
+            {
+                "location": "Alfa",
+                "variable": "t2m_max",
+                "time": pd.date_range("2024-01-01", "2024-12-31", freq="D"),
+                "value": 10.0,
+                "source": "openmeteo-era5",
+            }
+        ).to_parquet(target_path, index=False)
+        return target_path
+
+    code = run_above_gate(
+        GATE_ISSUE_DATES,
+        list_files=list_files,
+        download=download,
+        root=root,
+        fetch_era5=fake_fetch_era5,
+    )
+    assert code == 0
+    assert len(called) == 1
+    assert era5_path.is_file()
+
+    board = pd.read_csv(root / "results" / "verification" / "leaderboard.csv")
+    gfs_lead1 = board.loc[
+        board["model"].eq("gfs_seamless") & board["lead_day"].eq(1)
+    ].iloc[0]
+    assert gfs_lead1["crps_climatology"] == pytest.approx(2.0)
+    assert gfs_lead1["crpss_vs_climatology"] == pytest.approx(0.5)
+
+
+def test_run_above_gate_downloads_era5_from_hf_before_api_fallback(
+    tmp_path: Path,
+) -> None:
+    root, base_list_files, base_download = _e2e_workspace(tmp_path)
+    era5_src = root / "data" / "raw" / "openmeteo-era5.parquet"
+    hf_era5_rel = "baselines/openmeteo-era5.parquet"
+    hf_era5_copy = root / "hf_mirror" / hf_era5_rel
+    hf_era5_copy.parent.mkdir(parents=True, exist_ok=True)
+    hf_era5_copy.write_bytes(era5_src.read_bytes())
+    era5_src.unlink()
+
+    def list_files() -> list[str]:
+        return [*base_list_files(), hf_era5_rel]
+
+    def download(repo_id: str, repo_path: str) -> Path:
+        if repo_path == hf_era5_rel:
+            return hf_era5_copy
+        return base_download(repo_id, repo_path)
+
+    def fail_if_api_called(
+        region: dict[str, object], target_path: Path, start: str, end: str
+    ) -> Path:
+        raise AssertionError("Open-Meteo API fallback must not run when HF has ERA5")
+
+    code = run_above_gate(
+        GATE_ISSUE_DATES,
+        list_files=list_files,
+        download=download,
+        root=root,
+        fetch_era5=fail_if_api_called,
+    )
+    assert code == 0
+    board = pd.read_csv(root / "results" / "verification" / "leaderboard.csv")
+    gfs_lead1 = board.loc[
+        board["model"].eq("gfs_seamless") & board["lead_day"].eq(1)
+    ].iloc[0]
+    assert gfs_lead1["crpss_vs_climatology"] == pytest.approx(0.5)

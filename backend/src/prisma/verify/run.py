@@ -77,11 +77,13 @@ MIN_SAMPLE = 10
 MEMBER_FRACTION = 4, 5  # at least 80 % of the nominal member count present
 LOCAL_TZ = "America/Argentina/Buenos_Aires"
 DEFAULT_REPO = "Akunimal/prisma-climate"
+HF_ERA5_REL = "baselines/openmeteo-era5.parquet"
 BAND_MORNING = "00:00-11:59"
 BAND_AFTERNOON = "12:00-23:59"
 ERA5_REL = Path("data") / "raw" / "openmeteo-era5.parquet"
 ADJ_REL = Path("results") / "climatology_adjustment" / "smn_era5_adjustment.csv"
 CATALOGUE_REL = Path("data") / "smn_probe" / "estaciones" / "estaciones_smn.txt"
+RESOLUTION_REL = Path("results") / "regtemp_names" / "region_resolution.csv"
 REGION_REL = Path("configs") / "regions" / "argentina.yaml"
 SOURCES_REL = Path("configs") / "sources.yaml"
 OUT_DIR_REL = Path("results") / "verification"
@@ -282,6 +284,72 @@ def climatology_samples(
     return values
 
 
+def _build_era5_index(
+    era5: pd.DataFrame,
+    train_start: Any,
+    train_end: Any,
+) -> dict[tuple[str, str], tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Pre-index ERA5 rows inside [train_start, train_end] by (location, variable)."""
+    if era5.empty:
+        return {}
+    work = era5[["location", "variable", "time", "value"]].copy()
+    work["time"] = pd.to_datetime(work["time"])
+    t_start = pd.Timestamp(train_start)
+    t_end = pd.Timestamp(train_end)
+    work = work.loc[(work["time"] >= t_start) & (work["time"] <= t_end)]
+    if work.empty:
+        return {}
+    work = work.drop_duplicates(subset=["location", "variable", "time"], keep="first")
+    work = work.sort_values("time")
+    doy_raw = work["time"].dt.day_of_year.to_numpy(dtype=int)
+    leap_shift = (work["time"].dt.is_leap_year & (work["time"].dt.day_of_year > 59)).to_numpy(
+        dtype=int
+    )
+    work["_doy"] = doy_raw - leap_shift
+    work["_month"] = work["time"].dt.month.to_numpy(dtype=int)
+    index: dict[tuple[str, str], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    for (loc, var), grp in work.groupby(["location", "variable"], sort=False):
+        index[(str(loc), str(var))] = (
+            grp["_doy"].to_numpy(dtype=int),
+            grp["_month"].to_numpy(dtype=int),
+            grp["value"].to_numpy(dtype=float),
+        )
+    return index
+
+
+def _build_adjustment_map(
+    adjustment: pd.DataFrame,
+) -> dict[tuple[str, str, int], float]:
+    if adjustment.empty:
+        return {}
+    return {
+        (str(row.location), str(row.variable), int(row.calendar_month)): float(
+            row.mean_diff_smn_minus_era5
+        )
+        for row in adjustment.itertuples(index=False)
+    }
+
+
+def _build_obs_lookup(
+    observations: pd.DataFrame,
+) -> dict[tuple[str, str, pd.Timestamp], float]:
+    if observations.empty:
+        return {}
+    times = pd.to_datetime(observations["time"])
+    lookup: dict[tuple[str, str, pd.Timestamp], float] = {}
+    for loc, var, ts, val in zip(
+        observations["location"],
+        observations["variable"],
+        times,
+        observations["value"],
+        strict=True,
+    ):
+        key = (str(loc), str(var), pd.Timestamp(ts))
+        if key not in lookup:
+            lookup[key] = float(val)
+    return lookup
+
+
 def score_pairs(
     pairs: pd.DataFrame,
     observations: pd.DataFrame,
@@ -302,6 +370,12 @@ def score_pairs(
     beyond ``PERSISTENCE_MAX_LEAD`` is NaN (``n/a``, section 4.3).
     """
     group_cols = ["issue_time", "model", "location", "variable", "time", "lead_day"]
+    era5_index = _build_era5_index(era5, train_start, train_end)
+    adj_map = _build_adjustment_map(adjustment)
+    obs_lookup = _build_obs_lookup(observations)
+
+    samples_cache: dict[tuple[str, str, int], np.ndarray] = {}
+    clim_crps_cache: dict[tuple[str, str, int, float], float] = {}
     persistence_cache: dict[tuple[str, str, Any], float] = {}
     records: list[dict[str, Any]] = []
     for key, group in pairs.groupby(group_cols, sort=False):
@@ -341,15 +415,54 @@ def score_pairs(
             continue
         raw = crps_ensemble(members, obs_value)
 
-        samples = climatology_samples(
-            era5, adjustment, location, variable, target, train_start, train_end
-        )
-        clim = crps_from_samples(samples, obs_value) if samples.size else float("nan")
+        target_doy = _norm_doy(pd.Timestamp(target))
+        clim_key = (str(location), str(variable), target_doy, obs_value)
+        if clim_key in clim_crps_cache:
+            clim = clim_crps_cache[clim_key]
+        else:
+            sample_key = (str(location), str(variable), target_doy)
+            if sample_key not in samples_cache:
+                entry = era5_index.get((str(location), str(variable)))
+                if entry is None:
+                    samples_cache[sample_key] = np.empty(0, dtype=float)
+                else:
+                    doys, months, raw_vals = entry
+                    distance = np.abs(doys - target_doy)
+                    distance = np.minimum(distance, 365 - distance)
+                    mask = distance <= CAL_WINDOW_DAYS
+                    if not mask.any():
+                        samples_cache[sample_key] = np.empty(0, dtype=float)
+                    else:
+                        sel_months = months[mask]
+                        missing = sorted(
+                            {
+                                int(m)
+                                for m in sel_months
+                                if (str(location), str(variable), int(m)) not in adj_map
+                            }
+                        )
+                        if missing:
+                            raise ValueError(
+                                f"no frozen adjustment for {location} {variable} months {missing}"
+                            )
+                        diffs = np.array(
+                            [adj_map[(str(location), str(variable), int(m))] for m in sel_months],
+                            dtype=float,
+                        )
+                        samples_cache[sample_key] = raw_vals[mask] + diffs
+            samples = samples_cache[sample_key]
+            clim = crps_from_samples(samples, obs_value) if samples.size else float("nan")
+            clim_crps_cache[clim_key] = clim
 
         cache_key = (location, variable, issue_time)
         if cache_key not in persistence_cache:
-            persistence_cache[cache_key] = persistence_value(
-                observations, location, variable, issue_time
+            stamp = pd.Timestamp(issue_time)
+            if stamp.tzinfo is None:
+                stamp = stamp.tz_localize("UTC")
+            cutoff = stamp.tz_convert(LOCAL_TZ).tz_localize(None).normalize()
+            target_day = cutoff - pd.Timedelta(days=1)
+            persistence_cache[cache_key] = obs_lookup.get(
+                (str(location), str(variable), target_day), float("nan")
             )
         reference = persistence_cache[cache_key]
         if int(lead_day) <= PERSISTENCE_MAX_LEAD and np.isfinite(reference):
@@ -664,12 +777,73 @@ def observations_long(
     return kept.sort_values(["location", "variable", "time"]).reset_index(drop=True), diffs
 
 
+def load_catalogue_nro_names(root: Path) -> dict[str, str]:
+    """Load SMN NRO -> station name from local catalogue or committed resolution CSV."""
+    catalogue_path = root / CATALOGUE_REL
+    if catalogue_path.is_file():
+        from ..report.smn_leg import parse_catalogue_nro_names
+
+        return parse_catalogue_nro_names(catalogue_path)
+    resolution_path = root / RESOLUTION_REL
+    if resolution_path.is_file():
+        table = pd.read_csv(resolution_path, dtype={"smn_nro": str})
+        resolved = table.loc[table["status"].astype(str).str.startswith("resolved")]
+        return {
+            str(row.smn_nro).strip(): str(row.catalogue_name).strip()
+            for row in resolved.itertuples(index=False)
+            if pd.notna(row.smn_nro) and pd.notna(row.catalogue_name)
+        }
+    raise FileNotFoundError(
+        f"SMN station catalogue not found at {catalogue_path} or {resolution_path}"
+    )
+
+
+def _default_fetch_era5(
+    region: dict[str, Any], target_path: Path, start: str, end: str
+) -> Path:
+    from ..ingest.openmeteo import OpenMeteoEra5
+
+    return OpenMeteoEra5().run(
+        region,
+        target_path.parent,
+        day_convention="local_calendar",
+        start=start,
+        end=end,
+        incremental=False,
+    )
+
+
+def load_era5_reference(
+    root: Path,
+    region: dict[str, Any],
+    train_start: str,
+    train_end: str,
+    *,
+    hf_paths: Sequence[str] | None = None,
+    fetch_hf: Callable[[str, str], Path] | None = None,
+    repo: str = DEFAULT_REPO,
+    fetch_era5: Callable[[dict[str, Any], Path, str, str], Path] | None = None,
+) -> pd.DataFrame:
+    """Load ERA5 reference from local disk, public HF baseline, or Open-Meteo."""
+    era5_path = root / ERA5_REL
+    if not era5_path.is_file():
+        if hf_paths is not None and HF_ERA5_REL in hf_paths and fetch_hf is not None:
+            era5_path = fetch_hf(repo, HF_ERA5_REL)
+        else:
+            fetcher = fetch_era5 if fetch_era5 is not None else _default_fetch_era5
+            era5_path = fetcher(region, era5_path, train_start, train_end)
+    era5 = pd.read_parquet(era5_path)
+    era5 = era5.loc[era5["source"].eq("openmeteo-era5")]
+    return era5[["location", "variable", "time", "value"]]
+
+
 def run_above_gate(
     issue_dates: int,
     *,
     list_files: Callable[[], list[str]] | None = None,
     download: Callable[[str, str], Path] | None = None,
     root: Path | None = None,
+    fetch_era5: Callable[[dict[str, Any], Path, str, str], Path] | None = None,
 ) -> int:
     """Full Phase 1 pipeline; only reachable once the gate count is >= 15.
 
@@ -699,6 +873,10 @@ def run_above_gate(
     else:
         fetch = download
 
+    region = load_region(root / REGION_REL)
+    region_locations = {str(station["name"]) for station in region["stations"]}
+    member_counts = load_member_counts(root)
+
     forecast_paths = sorted(
         p for p in paths if p.startswith("forecasts/") and p.endswith(".parquet")
     )
@@ -710,29 +888,53 @@ def run_above_gate(
         if (kind := _payload_kind(p)) is not None and p.endswith(".zip")
     }
     obs_paths = sorted(kind_by_path)
-    forecasts = pd.concat(
-        [pd.read_parquet(fetch(repo, p)) for p in forecast_paths],
-        ignore_index=True,
+    forecast_frames: list[pd.DataFrame] = []
+    for p in forecast_paths:
+        frame = pd.read_parquet(fetch(repo, p))
+        subset = frame.loc[
+            frame["location"].isin(region_locations)
+            & frame["variable"].isin(TEMP_VARIABLES)
+        ]
+        if not subset.empty:
+            forecast_frames.append(subset)
+    forecasts = (
+        pd.concat(forecast_frames, ignore_index=True)
+        if forecast_frames
+        else pd.DataFrame(
+            columns=[
+                "issue_time",
+                "model",
+                "location",
+                "variable",
+                "time",
+                "lead_day",
+                "member",
+                "value",
+                "quality_flag",
+            ]
+        )
     )
     payload_frames = [
         (kind_by_path[p], _parse_payload_zip(fetch(repo, p), kind_by_path[p]))
         for p in obs_paths
     ]
 
-    region = load_region(root / REGION_REL)
-    member_counts = load_member_counts(root)
-    from ..report.smn_leg import parse_catalogue_nro_names
-
-    catalogue = parse_catalogue_nro_names(root / CATALOGUE_REL)
+    catalogue = load_catalogue_nro_names(root)
     observations, product_diffs = observations_long(payload_frames, region, catalogue)
-
-    era5 = pd.read_parquet(root / ERA5_REL)
-    era5 = era5.loc[era5["source"].eq("openmeteo-era5")]
-    era5 = era5[["location", "variable", "time", "value"]]
-    adjustment = pd.read_csv(root / ADJ_REL)
 
     train_start = pd.Timestamp(region["history_start"])
     train_end = pd.Timestamp(date.today() - timedelta(days=400))
+    era5 = load_era5_reference(
+        root,
+        region,
+        train_start.strftime("%Y-%m-%d"),
+        train_end.strftime("%Y-%m-%d"),
+        hf_paths=paths,
+        fetch_hf=fetch,
+        repo=repo,
+        fetch_era5=fetch_era5,
+    )
+    adjustment = pd.read_csv(root / ADJ_REL)
     pairs = pair_forecasts_observations(forecasts, observations)
     scored = score_pairs(
         pairs,

@@ -24,8 +24,12 @@ def crps_ensemble(members: np.ndarray | list[float], observation: float) -> floa
     if not np.isfinite(y):
         raise ValueError("observation must be finite")
 
+    n = x.size
     term1 = float(np.mean(np.abs(x - y)))
-    term2 = float(np.mean(np.abs(x[:, None] - x[None, :])))
+    # Equivalent to mean(|x_i - x_j|) over all n^2 pairs in O(n log n) time and O(n) memory.
+    sorted_x = np.sort(x)
+    weights = 2 * np.arange(n, dtype=float) - (n - 1)
+    term2 = 2.0 * float(np.dot(weights, sorted_x)) / (n * n)
     return term1 - 0.5 * term2
 
 

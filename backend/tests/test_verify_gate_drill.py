@@ -18,7 +18,7 @@ import json
 from pathlib import Path
 
 import pytest
-from test_verify_run import _e2e_workspace
+from test_verify_run import E2E_STATION, _e2e_workspace
 
 from prisma.verify.leaderboard_doc import (
     GATE_ISSUE_DATES,
@@ -449,6 +449,60 @@ def test_build_leaderboard_document_boundary_14_vs_15(tmp_path: Path) -> None:
     assert doc15["gate"]["operational_leaderboard_published"] is False
     assert doc15["summary"] is None
     assert doc15["cells"] == []
+
+
+def test_auto_wire_clean_ci_workspace_without_gitignored_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clean CI runner (no data/smn_probe or data/raw) still publishes leaderboard."""
+    import pandas as pd
+
+    export_site_data = _get_export_site_data()
+    root, list_files, download = _e2e_workspace(tmp_path)
+
+    # Remove gitignored files to mirror a clean GitHub Actions checkout
+    (root / "data" / "smn_probe" / "estaciones" / "estaciones_smn.txt").unlink()
+    (root / "data" / "raw" / "openmeteo-era5.parquet").unlink()
+
+    # Provide committed resolution table with matching E2E station name
+    (root / "results" / "regtemp_names").mkdir(parents=True, exist_ok=True)
+    (root / "results" / "regtemp_names" / "region_resolution.csv").write_text(
+        "location,smn_nro,smn_name,catalogue_name,regtemp_name,days,status\n"
+        f"Alfa,87007,{E2E_STATION},{E2E_STATION},{E2E_STATION},365,resolved\n",
+        encoding="utf-8",
+    )
+
+    def fake_era5_run(self, region, out_dir, day_convention=None, **options):
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / "openmeteo-era5.parquet"
+        pd.DataFrame(
+            {
+                "location": "Alfa",
+                "variable": "t2m_max",
+                "time": pd.date_range("2024-01-01", "2024-12-31", freq="D"),
+                "value": 10.0,
+                "source": "openmeteo-era5",
+            }
+        ).to_parquet(path, index=False)
+        return path
+
+    monkeypatch.setattr("prisma.ingest.openmeteo.OpenMeteoEra5.run", fake_era5_run)
+
+    out_dir = root / "_site" / "data"
+    export_site_data(
+        root=root,
+        list_files=list_files,
+        download=download,
+        out_dir=out_dir,
+    )
+
+    doc = json.loads((out_dir / "leaderboard.json").read_text(encoding="utf-8"))
+    assert doc["gate"]["status"] == "unlocked"
+    assert doc["gate"]["operational_leaderboard_published"] is True
+    assert doc["summary"] is not None
+    assert doc["summary"]["n_cells"] == 3
+    assert doc["summary"]["n_sufficient"] == 1
 
 
 
