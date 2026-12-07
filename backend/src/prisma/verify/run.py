@@ -78,6 +78,7 @@ MEMBER_FRACTION = 4, 5  # at least 80 % of the nominal member count present
 LOCAL_TZ = "America/Argentina/Buenos_Aires"
 DEFAULT_REPO = "Akunimal/prisma-climate"
 HF_ERA5_REL = "baselines/openmeteo-era5.parquet"
+HF_GLOBAL_ERA5_REL = "baselines/openmeteo-era5-global.parquet"
 BAND_MORNING = "00:00-11:59"
 BAND_AFTERNOON = "12:00-23:59"
 ERA5_REL = Path("data") / "raw" / "openmeteo-era5.parquet"
@@ -189,18 +190,20 @@ def persistence_value(
     location: str,
     variable: str,
     issue_time: Any,
+    *,
+    tz_name: str = LOCAL_TZ,
 ) -> float:
-    """SMN observation of the last completed local day before the issue day.
+    """Observation of the last completed local day before the issue day.
 
-    Rule 3 of the 2026-11-14 amendment: the reference day is the local
-    calendar day (America/Argentina/Buenos_Aires) strictly before the local
-    date of ``issue_time``; if that day is not in the archive the answer is
-    NaN — persistence never looks further back.
+    Rule 3 of the 2026-11-14 amendment (extended to per-station timezones on
+    2026-12-07): the reference day is the local calendar day (``tz_name``)
+    strictly before the local date of ``issue_time``; if that day is not in
+    the archive the answer is NaN — persistence never looks further back.
     """
     stamp = pd.Timestamp(issue_time)
     if stamp.tzinfo is None:
         stamp = stamp.tz_localize("UTC")
-    cutoff = stamp.tz_convert(LOCAL_TZ).tz_localize(None).normalize()
+    cutoff = stamp.tz_convert(tz_name).tz_localize(None).normalize()
     target_day = cutoff - pd.Timedelta(days=1)
     series = observations.loc[
         observations["location"].eq(location) & observations["variable"].eq(variable)
@@ -228,6 +231,8 @@ def climatology_samples(
     target: Any,
     train_start: Any,
     train_end: Any,
+    *,
+    allow_missing_adjustment: bool = False,
 ) -> np.ndarray:
     """Adjusted ERA5 climatology sample for one target's calendar window.
 
@@ -235,7 +240,8 @@ def climatology_samples(
     pre-filtered to openmeteo-era5) inside the training window whose normalized
     day-of-year is within ``CAL_WINDOW_DAYS`` of the target (circular), each
     shifted by the frozen table's ``mean_diff_smn_minus_era5`` for that
-    station / variable / the sample row's own calendar month.
+    station / variable / the sample row's own calendar month (or 0.0 when
+    ``allow_missing_adjustment`` is True for global METAR stations).
     """
     target_stamp = pd.Timestamp(target)
     work = era5[["location", "variable", "time", "value"]].copy()
@@ -269,17 +275,20 @@ def climatology_samples(
     )
     diffs = table.reindex(keys)
     if diffs.isna().any():
-        months = [int(month) for month in selected["time"].dt.month]
-        missing = sorted(
-            {
-                month
-                for month, is_nan in zip(months, diffs.isna(), strict=True)
-                if is_nan
-            }
-        )
-        raise ValueError(
-            f"no frozen adjustment for {location} {variable} months {missing}"
-        )
+        if allow_missing_adjustment:
+            diffs = diffs.fillna(0.0)
+        else:
+            months = [int(month) for month in selected["time"].dt.month]
+            missing = sorted(
+                {
+                    month
+                    for month, is_nan in zip(months, diffs.isna(), strict=True)
+                    if is_nan
+                }
+            )
+            raise ValueError(
+                f"no frozen adjustment for {location} {variable} months {missing}"
+            )
     values = selected["value"].to_numpy(dtype=float) + diffs.to_numpy(dtype=float)
     return values
 
@@ -359,6 +368,8 @@ def score_pairs(
     train_start: Any,
     train_end: Any,
     member_counts: Mapping[str, int],
+    timezone_by_location: Mapping[str, str] | None = None,
+    unadjusted_locations: set[str] | None = None,
 ) -> pd.DataFrame:
     """Score raw / climatology / persistence for every paired member group.
 
@@ -373,6 +384,8 @@ def score_pairs(
     era5_index = _build_era5_index(era5, train_start, train_end)
     adj_map = _build_adjustment_map(adjustment)
     obs_lookup = _build_obs_lookup(observations)
+    tz_map = dict(timezone_by_location or {})
+    unadj_set = set(unadjusted_locations or ())
 
     samples_cache: dict[tuple[str, str, int], np.ndarray] = {}
     clim_crps_cache: dict[tuple[str, str, int, float], float] = {}
@@ -434,19 +447,34 @@ def score_pairs(
                         samples_cache[sample_key] = np.empty(0, dtype=float)
                     else:
                         sel_months = months[mask]
-                        missing = sorted(
-                            {
-                                int(m)
-                                for m in sel_months
-                                if (str(location), str(variable), int(m)) not in adj_map
-                            }
-                        )
-                        if missing:
-                            raise ValueError(
-                                f"no frozen adjustment for {location} {variable} months {missing}"
+                        allow_unadjusted = str(location) in unadj_set
+                        if not allow_unadjusted:
+                            missing = sorted(
+                                {
+                                    int(m)
+                                    for m in sel_months
+                                    if (str(location), str(variable), int(m)) not in adj_map
+                                    or not np.isfinite(
+                                        adj_map[(str(location), str(variable), int(m))]
+                                    )
+                                }
                             )
+                            if missing:
+                                raise ValueError(
+                                    f"no frozen adjustment for {location} {variable} "
+                                    f"months {missing}"
+                                )
                         diffs = np.array(
-                            [adj_map[(str(location), str(variable), int(m))] for m in sel_months],
+                            [
+                                adj_val
+                                if (
+                                    (adj_val := adj_map.get((str(location), str(variable), int(m))))
+                                    is not None
+                                    and np.isfinite(adj_val)
+                                )
+                                else 0.0
+                                for m in sel_months
+                            ],
                             dtype=float,
                         )
                         samples_cache[sample_key] = raw_vals[mask] + diffs
@@ -459,7 +487,8 @@ def score_pairs(
             stamp = pd.Timestamp(issue_time)
             if stamp.tzinfo is None:
                 stamp = stamp.tz_localize("UTC")
-            cutoff = stamp.tz_convert(LOCAL_TZ).tz_localize(None).normalize()
+            station_tz = tz_map.get(str(location)) or LOCAL_TZ
+            cutoff = stamp.tz_convert(station_tz).tz_localize(None).normalize()
             target_day = cutoff - pd.Timedelta(days=1)
             persistence_cache[cache_key] = obs_lookup.get(
                 (str(location), str(variable), target_day), float("nan")
@@ -592,6 +621,7 @@ def write_results(
     *,
     issue_dates: int,
     product_diffs: Mapping[str, Any] | None = None,
+    has_global_metar: bool = False,
 ) -> list[Path]:
     """Write the leaderboard tables under ``results/verification/`` (script-only)."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -621,6 +651,15 @@ def write_results(
         "2026-11-14 amendment).",
         "",
     ]
+    if has_global_metar:
+        lines.append(
+            "Global METAR verification (2026-12-07 amendment): non-Argentina stations "
+            "are verified against daily local-calendar METAR observations "
+            "(`quality_flag == ok`) using each station's IANA timezone for persistence "
+            "and unadjusted ERA5 climatology (`mean_diff = 0.0`, no aerodrome bias "
+            "correction until 1 full year of METAR-ERA5 overlap is archived)."
+        )
+        lines.append("")
     if product_diffs is not None:
         lines.append(
             "SMN product precedence (rule 6): the latest archived regtemp snapshot "
@@ -823,11 +862,25 @@ def load_era5_reference(
     fetch_hf: Callable[[str, str], Path] | None = None,
     repo: str = DEFAULT_REPO,
     fetch_era5: Callable[[dict[str, Any], Path, str, str], Path] | None = None,
+    expected_locations: set[str] | None = None,
 ) -> pd.DataFrame:
     """Load ERA5 reference from local disk, public HF baseline, or Open-Meteo."""
     era5_path = root / ERA5_REL
-    if not era5_path.is_file():
-        if hf_paths is not None and HF_ERA5_REL in hf_paths and fetch_hf is not None:
+    local_stale = False
+    if era5_path.is_file() and expected_locations:
+        local_locs = set(
+            pd.read_parquet(era5_path, columns=["location"])["location"].astype(str)
+        )
+        local_stale = not expected_locations.issubset(local_locs)
+    if not era5_path.is_file() or (
+        local_stale
+        and hf_paths is not None
+        and HF_GLOBAL_ERA5_REL in hf_paths
+        and fetch_hf is not None
+    ):
+        if hf_paths is not None and HF_GLOBAL_ERA5_REL in hf_paths and fetch_hf is not None:
+            era5_path = fetch_hf(repo, HF_GLOBAL_ERA5_REL)
+        elif hf_paths is not None and HF_ERA5_REL in hf_paths and fetch_hf is not None:
             era5_path = fetch_hf(repo, HF_ERA5_REL)
         else:
             fetcher = fetch_era5 if fetch_era5 is not None else _default_fetch_era5
@@ -835,6 +888,38 @@ def load_era5_reference(
     era5 = pd.read_parquet(era5_path)
     era5 = era5.loc[era5["source"].eq("openmeteo-era5")]
     return era5[["location", "variable", "time", "value"]]
+
+
+def _metar_observations_long(
+    global_stations: Sequence[dict[str, Any]],
+    paths: Sequence[str],
+    fetch: Callable[[str, str], Path],
+    repo: str,
+) -> pd.DataFrame:
+    """Aggregate ok-only daily METAR observations from HF regional parquets."""
+    has_regional = any(
+        len(p.replace("\\", "/").split("/")) == 5
+        and p.replace("\\", "/").startswith("observations/metar/")
+        and p.endswith(".parquet")
+        for p in paths
+    )
+    if not global_stations or not has_regional:
+        return pd.DataFrame(columns=["location", "variable", "time", "value"])
+
+    from ..report.metar_discrepancies import load_metar_from_hf
+
+    metar_df = load_metar_from_hf(
+        global_stations,
+        list_files=lambda: paths,
+        download=fetch,
+        repo=repo,
+    )
+    if metar_df.empty:
+        return pd.DataFrame(columns=["location", "variable", "time", "value"])
+    ok_mask = metar_df["quality_flag"].eq("ok") & metar_df["variable"].isin(TEMP_VARIABLES)
+    out = metar_df.loc[ok_mask, ["location", "variable", "time", "value"]].copy()
+    out["time"] = pd.to_datetime(out["time"]).dt.normalize()
+    return out.reset_index(drop=True)
 
 
 def run_above_gate(
@@ -853,7 +938,7 @@ def run_above_gate(
     in a temp directory; the defaults hit the public HF dataset and this
     checkout. The HF token is never read.
     """
-    from ..ingest.base import find_repo_root, load_region
+    from ..ingest.base import find_repo_root, load_all_regions, load_region
 
     root = find_repo_root() if root is None else Path(root)
     repo = os.environ.get("HF_DATASET_REPO", DEFAULT_REPO)
@@ -873,8 +958,24 @@ def run_above_gate(
     else:
         fetch = download
 
-    region = load_region(root / REGION_REL)
-    region_locations = {str(station["name"]) for station in region["stations"]}
+    ar_region = load_region(root / REGION_REL)
+    all_regions = load_all_regions(root)
+    ar_locations = {str(station["name"]) for station in ar_region["stations"]}
+    all_locations = {str(station["name"]) for station in all_regions["stations"]}
+    global_stations = [
+        station
+        for station in all_regions["stations"]
+        if str(station["name"]) not in ar_locations
+    ]
+    timezone_by_location = {
+        str(station["name"]): (
+            LOCAL_TZ
+            if str(station["name"]) in ar_locations
+            else str(station.get("timezone") or LOCAL_TZ)
+        )
+        for station in all_regions["stations"]
+    }
+    unadjusted_locations = all_locations - ar_locations
     member_counts = load_member_counts(root)
 
     forecast_paths = sorted(
@@ -892,7 +993,7 @@ def run_above_gate(
     for p in forecast_paths:
         frame = pd.read_parquet(fetch(repo, p))
         subset = frame.loc[
-            frame["location"].isin(region_locations)
+            frame["location"].isin(all_locations)
             & frame["variable"].isin(TEMP_VARIABLES)
         ]
         if not subset.empty:
@@ -920,19 +1021,33 @@ def run_above_gate(
     ]
 
     catalogue = load_catalogue_nro_names(root)
-    observations, product_diffs = observations_long(payload_frames, region, catalogue)
+    smn_observations, product_diffs = observations_long(
+        payload_frames, ar_region, catalogue
+    )
+    metar_observations = _metar_observations_long(global_stations, paths, fetch, repo)
+    has_global_metar = not metar_observations.empty
+    if has_global_metar:
+        observations = (
+            pd.concat([smn_observations, metar_observations], ignore_index=True)
+            .drop_duplicates(subset=["location", "variable", "time"], keep="first")
+            .sort_values(["location", "variable", "time"])
+            .reset_index(drop=True)
+        )
+    else:
+        observations = smn_observations
 
-    train_start = pd.Timestamp(region["history_start"])
+    train_start = pd.Timestamp(ar_region["history_start"])
     train_end = pd.Timestamp(date.today() - timedelta(days=400))
     era5 = load_era5_reference(
         root,
-        region,
+        ar_region,
         train_start.strftime("%Y-%m-%d"),
         train_end.strftime("%Y-%m-%d"),
         hf_paths=paths,
         fetch_hf=fetch,
         repo=repo,
         fetch_era5=fetch_era5,
+        expected_locations=all_locations,
     )
     adjustment = pd.read_csv(root / ADJ_REL)
     pairs = pair_forecasts_observations(forecasts, observations)
@@ -944,6 +1059,8 @@ def run_above_gate(
         train_start=train_start,
         train_end=train_end,
         member_counts=member_counts,
+        timezone_by_location=timezone_by_location,
+        unadjusted_locations=unadjusted_locations,
     )
     board = leaderboard(scored)
     strata = leaderboard(scored, by_stratum=True)
@@ -953,6 +1070,7 @@ def run_above_gate(
         root / OUT_DIR_REL,
         issue_dates=issue_dates,
         product_diffs=product_diffs,
+        has_global_metar=has_global_metar,
     )
     n_missing = int(scored["case_status"].eq("missing_members").sum()) if len(scored) else 0
     print(

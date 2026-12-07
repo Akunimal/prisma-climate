@@ -96,13 +96,32 @@ def load_region(path: Path) -> dict[str, Any]:
     return region
 
 
+def _station_with_region_defaults(
+    st: dict[str, Any],
+    reg: dict[str, Any],
+) -> dict[str, Any]:
+    st_copy = dict(st)
+    if not st_copy.get("region"):
+        st_copy["region"] = reg.get("id")
+    if not st_copy.get("timezone"):
+        st_copy["timezone"] = reg.get("timezone")
+    return st_copy
+
+
 def load_all_regions(root: Path) -> dict[str, Any]:
     regions_dir = Path(root) / "configs" / "regions"
     region_files = sorted(regions_dir.glob("*.yaml"))
     if not region_files:
         raise FileNotFoundError(f"no region yaml files found in {regions_dir}")
     if len(region_files) == 1:
-        return load_region(region_files[0])
+        reg = load_region(region_files[0])
+        return {
+            **reg,
+            "stations": [
+                _station_with_region_defaults(st, reg)
+                for st in reg.get("stations", [])
+            ],
+        }
     stations: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     files_ordered = sorted(
@@ -115,9 +134,7 @@ def load_all_regions(root: Path) -> dict[str, Any]:
             st_id = str(st["id"])
             if st_id not in seen_ids:
                 seen_ids.add(st_id)
-                st_copy = dict(st)
-                st_copy.setdefault("region", reg.get("id"))
-                stations.append(st_copy)
+                stations.append(_station_with_region_defaults(st, reg))
     return {
         "id": "global",
         "name": "Global (Planetary)",

@@ -72,12 +72,6 @@ jobs:
       - name: Install project
         run: uv sync --project backend
 
-      - name: Cache Argentina ERA5 climatology reference
-        uses: actions/cache@v4
-        with:
-          path: data/raw/openmeteo-era5.parquet
-          key: era5-argentina-${{ hashFiles('configs/regions/argentina.yaml') }}-v1
-
       - name: Export the static JSON tree
         run: >
           uv run --project backend --with huggingface_hub

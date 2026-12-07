@@ -126,3 +126,59 @@ def test_build_leaderboard_document_unlocked_with_synthetic_csv(tmp_path: Path) 
     assert "Infinity" not in serialized
     decoded = json.loads(serialized)
     assert decoded["cells"][1]["crpss_vs_climatology"] is None
+
+
+def test_build_leaderboard_document_discloses_unadjusted_era5_when_global_cells_present(
+    tmp_path: Path,
+) -> None:
+    reg_dir = tmp_path / "configs" / "regions"
+    reg_dir.mkdir(parents=True)
+    (reg_dir / "argentina.yaml").write_text(
+        "\n".join(
+            [
+                "id: argentina",
+                "name: Argentina",
+                "timezone: America/Argentina/Buenos_Aires",
+                "history_start: 1996-01-01",
+                "stations:",
+                "  - id: aeroparque",
+                "    name: Aeroparque",
+                "    lat: -34.559",
+                "    lon: -58.416",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    csv_file = tmp_path / "leaderboard.csv"
+    base_row = {
+        "variable": "t2m_max",
+        "model": "gfs_seamless",
+        "lead_day": 1,
+        "n_pairs": 15,
+        "n_missing": 0,
+        "insufficient": False,
+        "n_climatology": 15,
+        "n_persistence": 15,
+        "crps_raw": 1.4,
+        "crps_climatology": 2.1,
+        "crps_persistence": 2.3,
+        "crpss_vs_climatology": 0.33,
+        "crpss_vs_persistence": 0.39,
+    }
+    pd.DataFrame.from_records([{**base_row, "location": "Aeroparque"}]).to_csv(
+        csv_file, index=False
+    )
+    ar_only = build_leaderboard_document(
+        tmp_path, override_issue_dates=15, override_csv_path=csv_file
+    )
+    assert "unadjusted ERA5" not in ar_only["gate"]["note"]
+
+    pd.DataFrame.from_records(
+        [{**base_row, "location": "Aeroparque"}, {**base_row, "location": "Tokyo Haneda"}]
+    ).to_csv(csv_file, index=False)
+    global_doc = build_leaderboard_document(
+        tmp_path, override_issue_dates=15, override_csv_path=csv_file
+    )
+    assert "unadjusted ERA5" in global_doc["gate"]["note"]
+    assert "mean_diff = 0.0" in global_doc["gate"]["note"]

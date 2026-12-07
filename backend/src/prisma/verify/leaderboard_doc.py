@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ..ingest.base import load_region
 from .run import GATE_ISSUE_DATES, MIN_SAMPLE
 
 SCHEMA_VERSION = "1.0"
@@ -239,6 +240,28 @@ def build_leaderboard_document(
         "mean_crpss_vs_persistence": _mean_metric("crpss_vs_persistence"),
     }
 
+    ar_yaml = root / "configs" / "regions" / "argentina.yaml"
+    ar_locations: set[str] = set()
+    if ar_yaml.is_file():
+        ar_locations = {
+            str(st["name"]) for st in load_region(ar_yaml).get("stations", [])
+        }
+    has_global_metar = bool(ar_locations) and any(
+        c["location"] not in ar_locations for c in clean_cells if c["location"]
+    )
+    note = (
+        "Operational verification leaderboard (raw ensemble vs climatology vs "
+        f"persistence) computed over {issue_dates} distinct issue dates in accordance "
+        "with docs/EVALUATION_PROTOCOL.md."
+    )
+    if has_global_metar:
+        note += (
+            " Non-Argentina METAR stations are verified against daily quality_flag == ok "
+            "METAR observations using each station's local IANA timezone for persistence "
+            "and unadjusted ERA5 climatology (mean_diff = 0.0) per the 2026-12-07 "
+            "protocol amendment."
+        )
+
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": now_iso,
@@ -250,11 +273,7 @@ def build_leaderboard_document(
             "remaining_issue_dates": 0,
             "open": True,
             "operational_leaderboard_published": True,
-            "note": (
-                "Operational verification leaderboard (raw ensemble vs climatology vs "
-                f"persistence) computed over {issue_dates} distinct issue dates in accordance "
-                "with docs/EVALUATION_PROTOCOL.md."
-            ),
+            "note": note,
         },
         "summary": summary,
         "models": models_found,

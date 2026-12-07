@@ -505,4 +505,86 @@ def test_auto_wire_clean_ci_workspace_without_gitignored_files(
     assert doc["summary"]["n_sufficient"] == 1
 
 
+def test_export_site_data_includes_global_metar_cells(tmp_path: Path) -> None:
+    import pandas as pd
+    from test_verify_run import _beta_metar_raw_rows, _e2e_forecast_frame, _e2e_issue_days
+
+    export_site_data = _get_export_site_data()
+    root, base_list_files, base_download = _e2e_workspace(tmp_path)
+    (root / "data" / "smn_probe" / "estaciones" / "estaciones_smn.txt").unlink()
+    (root / "results" / "regtemp_names").mkdir(parents=True, exist_ok=True)
+    (root / "results" / "regtemp_names" / "region_resolution.csv").write_text(
+        "location,smn_nro,smn_name,catalogue_name,regtemp_name,days,status\n"
+        f"Alfa,87007,{E2E_STATION},{E2E_STATION},{E2E_STATION},365,resolved\n",
+        encoding="utf-8",
+    )
+    (root / "configs" / "regions" / "asia.yaml").write_text(
+        "id: asia\ntimezone: Asia/Tokyo\nhistory_start: 2024-01-01\n"
+        "stations:\n  - id: beta\n    name: Beta\n    lat: 35.55\n"
+        "    lon: 139.78\n    icao: RJTT\n    timezone: Asia/Tokyo\n",
+        encoding="utf-8",
+    )
+
+    days = _e2e_issue_days()
+    target_days = [d + pd.Timedelta(days=1) for d in days]
+    for day in days:
+        rel = (
+            Path("forecasts")
+            / day.strftime("%Y-%m-%d")
+            / f"openmeteo-ensemble_{day.strftime('%Y-%m-%d')}.parquet"
+        )
+        existing = pd.read_parquet(root / rel)
+        beta_rows = _e2e_forecast_frame(
+            [
+                dict(
+                    issue_time=existing["issue_time"].iloc[0],
+                    model="gfs_seamless",
+                    location="Beta",
+                    variable="t2m_max",
+                    time=day + pd.Timedelta(days=1),
+                    lead_day=1,
+                    member=m,
+                    value=15.0,
+                    quality_flag="ok",
+                )
+                for m in range(5)
+            ]
+        )
+        pd.concat([existing, beta_rows], ignore_index=True).to_parquet(
+            root / rel, index=False
+        )
+
+    era5_alfa = pd.read_parquet(root / "data" / "raw" / "openmeteo-era5.parquet")
+    era5_beta = era5_alfa.copy()
+    era5_beta["location"] = "Beta"
+    hf_global_era5 = "baselines/openmeteo-era5-global.parquet"
+    (root / "hf_mirror" / hf_global_era5).parent.mkdir(parents=True, exist_ok=True)
+    pd.concat([era5_alfa, era5_beta], ignore_index=True).to_parquet(
+        root / "hf_mirror" / hf_global_era5, index=False
+    )
+    (root / "data" / "raw" / "openmeteo-era5.parquet").unlink()
+
+    metar_rel = "observations/metar/asia/2026/beta.parquet"
+    (root / "hf_mirror" / metar_rel).parent.mkdir(parents=True, exist_ok=True)
+    _beta_metar_raw_rows(target_days[:-1], target_days[-1]).to_parquet(
+        root / "hf_mirror" / metar_rel, index=False
+    )
+
+    def list_files() -> list[str]:
+        return [*base_list_files(), hf_global_era5, metar_rel]
+
+    def download(repo_id: str, repo_path: str) -> Path:
+        if repo_path in (hf_global_era5, metar_rel):
+            return root / "hf_mirror" / repo_path
+        return base_download(repo_id, repo_path)
+
+    out_dir = root / "_site" / "data"
+    export_site_data(root=root, list_files=list_files, download=download, out_dir=out_dir)
+
+    doc = json.loads((out_dir / "leaderboard.json").read_text(encoding="utf-8"))
+    assert doc["gate"]["operational_leaderboard_published"] is True
+    locs = {c["location"] for c in doc["cells"]}
+    assert {"Alfa", "Beta"} <= locs
+
+
 

@@ -320,3 +320,64 @@ jobs:
           echo "3b02ad69d6f3962f8f698733ae77e3d77a9f56394b3af06275440260fdd93f2f  published_era5.parquet" \
             | sha256sum --check --strict -
 
+  era5_global_baseline:
+    needs: era5_baseline
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Check that Hugging Face is configured
+        run: |
+          if [ -z "$HF_TOKEN" ] || [ -z "$HF_DATASET_REPO" ]; then
+            echo "::error::HF_TOKEN (secret) or HF_DATASET_REPO (variable) is not configured"
+            exit 1
+          fi
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          enable-cache: true
+
+      - name: Install project
+        run: uv sync --project backend
+
+      - name: Download global ERA5 baseline from Release and verify sha256
+        run: |
+          mkdir -p data/global-baseline-release
+          gh release download baseline-era5-global \
+            --repo "${{ github.repository }}" \
+            --pattern "openmeteo-era5.parquet" \
+            --dir data/global-baseline-release \
+            --clobber
+          echo "0570d6bf1a1d87720eea4ba6668f7d49d8fdd093372c1a1305929c9494a6be01  data/global-baseline-release/openmeteo-era5.parquet" \
+            | sha256sum --check --strict -
+
+      - name: Publish global ERA5 baseline to Hugging Face
+        run: |
+          uv run --project backend --with huggingface_hub python - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+
+          token = os.environ["HF_TOKEN"]
+          repo = os.environ["HF_DATASET_REPO"]
+          target = "baselines/openmeteo-era5-global.parquet"
+          api = HfApi(token=token)
+          api.upload_file(
+              path_or_fileobj="data/global-baseline-release/openmeteo-era5.parquet",
+              path_in_repo=target,
+              repo_id=repo,
+              repo_type="dataset",
+              commit_message="baseline era5 global 132 stations (2018-2026)",
+          )
+          print(f"uploaded {target} -> {repo}/{target}")
+          PY
+
+      - name: Verify published global ERA5 baseline sha256
+        run: |
+          curl -fsSL -o published_global_era5.parquet \
+            "https://huggingface.co/datasets/${HF_DATASET_REPO}/resolve/main/baselines/openmeteo-era5-global.parquet"
+          echo "0570d6bf1a1d87720eea4ba6668f7d49d8fdd093372c1a1305929c9494a6be01  published_global_era5.parquet" \
+            | sha256sum --check --strict -
+

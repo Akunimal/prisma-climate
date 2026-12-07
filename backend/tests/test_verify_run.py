@@ -24,6 +24,7 @@ from prisma.verify.run import (
     gate_message,
     issue_band,
     leaderboard,
+    load_era5_reference,
     load_member_counts,
     main,
     observations_long,
@@ -1182,3 +1183,441 @@ def test_run_above_gate_downloads_era5_from_hf_before_api_fallback(
         board["model"].eq("gfs_seamless") & board["lead_day"].eq(1)
     ].iloc[0]
     assert gfs_lead1["crpss_vs_climatology"] == pytest.approx(0.5)
+
+
+def test_persistence_value_uses_station_local_timezone() -> None:
+    observations = pd.DataFrame(
+        [
+            dict(location="Tokyo", variable="t2m_max", time="2026-11-24", value=12.0),
+            dict(location="Tokyo", variable="t2m_max", time="2026-11-25", value=18.0),
+            dict(location="LA", variable="t2m_max", time="2026-11-24", value=22.0),
+            dict(location="LA", variable="t2m_max", time="2026-11-25", value=29.0),
+        ]
+    )
+    # 2026-11-25T16:00:00Z is 2026-11-26 01:00 JST (target_day 2026-11-25)
+    # and 2026-11-25 08:00 PST (target_day 2026-11-24).
+    assert persistence_value(
+        observations, "Tokyo", "t2m_max", "2026-11-25T16:00:00Z", tz_name="Asia/Tokyo"
+    ) == pytest.approx(18.0)
+    assert persistence_value(
+        observations,
+        "LA",
+        "t2m_max",
+        "2026-11-25T16:00:00Z",
+        tz_name="America/Los_Angeles",
+    ) == pytest.approx(22.0)
+
+
+def test_score_pairs_allows_unadjusted_global_locations_but_strict_for_argentina() -> None:
+    paired = pd.DataFrame(
+        [
+            dict(
+                issue_time="2026-11-25T16:00:00Z",
+                model="gfs_seamless",
+                location="Tokyo",
+                variable="t2m_max",
+                time="2026-11-26",
+                lead_day=1,
+                member=0,
+                value=15.0,
+                quality_flag="ok",
+                obs_value=14.0,
+            ),
+            dict(
+                issue_time="2026-11-25T16:00:00Z",
+                model="gfs_seamless",
+                location="Salta",
+                variable="t2m_max",
+                time="2026-11-26",
+                lead_day=1,
+                member=0,
+                value=25.0,
+                quality_flag="ok",
+                obs_value=24.0,
+            ),
+        ]
+    )
+    era5 = pd.DataFrame(
+        [
+            dict(location="Tokyo", variable="t2m_max", time="2024-11-26", value=12.0),
+            dict(location="Salta", variable="t2m_max", time="2024-11-26", value=22.0),
+        ]
+    )
+    empty_adj = pd.DataFrame(
+        columns=["location", "variable", "calendar_month", "mean_diff_smn_minus_era5"]
+    )
+    empty_obs = pd.DataFrame(columns=["location", "variable", "time", "value"])
+
+    # Global location succeeds with unadjusted ERA5 (diff=0.0 -> |12 - 14| = 2.0)
+    scored = score_pairs(
+        paired.loc[paired["location"].eq("Tokyo")],
+        empty_obs,
+        era5,
+        empty_adj,
+        train_start="2024-01-01",
+        train_end="2025-11-01",
+        member_counts={"gfs_seamless": 1},
+        unadjusted_locations={"Tokyo"},
+    )
+    assert scored.iloc[0]["climatology_crps"] == pytest.approx(2.0)
+
+    # Argentina location still raises ValueError when adjustment is missing
+    with pytest.raises(ValueError, match="no frozen adjustment"):
+        score_pairs(
+            paired.loc[paired["location"].eq("Salta")],
+            empty_obs,
+            era5,
+            empty_adj,
+            train_start="2024-01-01",
+            train_end="2025-11-01",
+            member_counts={"gfs_seamless": 1},
+            unadjusted_locations={"Tokyo"},
+        )
+
+
+def test_score_pairs_uses_timezone_by_location_for_persistence() -> None:
+    paired = pd.DataFrame(
+        [
+            dict(
+                issue_time="2026-11-25T16:00:00Z",
+                model="gfs_seamless",
+                location="Tokyo",
+                variable="t2m_max",
+                time="2026-11-26",
+                lead_day=1,
+                member=0,
+                value=15.0,
+                quality_flag="ok",
+                obs_value=20.0,
+            ),
+            dict(
+                issue_time="2026-11-25T16:00:00Z",
+                model="gfs_seamless",
+                location="LA",
+                variable="t2m_max",
+                time="2026-11-26",
+                lead_day=1,
+                member=0,
+                value=25.0,
+                quality_flag="ok",
+                obs_value=24.0,
+            ),
+        ]
+    )
+    observations = pd.DataFrame(
+        [
+            dict(location="Tokyo", variable="t2m_max", time="2026-11-24", value=10.0),
+            dict(location="Tokyo", variable="t2m_max", time="2026-11-25", value=18.0),
+            dict(location="LA", variable="t2m_max", time="2026-11-24", value=21.0),
+            dict(location="LA", variable="t2m_max", time="2026-11-25", value=29.0),
+        ]
+    )
+    empty_era5 = pd.DataFrame(columns=["location", "variable", "time", "value"])
+    empty_adj = pd.DataFrame(
+        columns=["location", "variable", "calendar_month", "mean_diff_smn_minus_era5"]
+    )
+    scored = score_pairs(
+        paired,
+        observations,
+        empty_era5,
+        empty_adj,
+        train_start="2024-01-01",
+        train_end="2025-11-01",
+        member_counts={"gfs_seamless": 1},
+        timezone_by_location={
+            "Tokyo": "Asia/Tokyo",
+            "LA": "America/Los_Angeles",
+        },
+        unadjusted_locations={"Tokyo", "LA"},
+    )
+    by_loc = scored.set_index("location")
+    # Tokyo target_day 2026-11-25 -> ref 18.0, |18 - 20| = 2.0
+    assert by_loc.loc["Tokyo", "persistence_crps"] == pytest.approx(2.0)
+    # LA target_day 2026-11-24 -> ref 21.0, |21 - 24| = 3.0
+    assert by_loc.loc["LA", "persistence_crps"] == pytest.approx(3.0)
+
+
+def _beta_metar_raw_rows(
+    days_ok: list[pd.Timestamp],
+    suspect_day: pd.Timestamp,
+    target_set: set[pd.Timestamp] | None = None,
+) -> pd.DataFrame:
+    """Build raw hourly METAR records for Beta (Asia/Tokyo, UTC+9)."""
+    rows: list[dict[str, object]] = []
+    targets = (
+        target_set
+        if target_set is not None
+        else {d for d in days_ok if d >= pd.Timestamp("2026-11-12")}
+    )
+    for day in days_ok:
+        # Local 00:00..23:00 in Asia/Tokyo -> previous UTC day 15:00 .. day 14:00
+        start_local = day.tz_localize("Asia/Tokyo")
+        val = 14.0 if day in targets else 10.0
+        for h in range(24):
+            ts_utc = (start_local + pd.Timedelta(hours=h)).tz_convert("UTC")
+            rows.append(
+                {
+                    "station_id": "beta",
+                    "icao": "RJTT",
+                    "region": "asia",
+                    "obs_time_utc": ts_utc.isoformat().replace("+00:00", "Z"),
+                    "obs_epoch": int(ts_utc.timestamp()),
+                    "temperature_c": val,
+                    "precip_mm": 0.0,
+                    "raw_metar": "",
+                    "source": "noaa_awc_metar",
+                    "retrieved_at_utc": ts_utc.isoformat().replace("+00:00", "Z"),
+                }
+            )
+    # Add suspect day: 18 hours but skip hours 12..17 (max_window_count=1 < 3)
+    start_suspect = suspect_day.tz_localize("Asia/Tokyo")
+    for h in [*range(0, 12), *range(18, 24)]:
+        ts_utc = (start_suspect + pd.Timedelta(hours=h)).tz_convert("UTC")
+        rows.append(
+            {
+                "station_id": "beta",
+                "icao": "RJTT",
+                "region": "asia",
+                "obs_time_utc": ts_utc.isoformat().replace("+00:00", "Z"),
+                "obs_epoch": int(ts_utc.timestamp()),
+                "temperature_c": 99.0,
+                "precip_mm": 0.0,
+                "raw_metar": "",
+                "source": "noaa_awc_metar",
+                "retrieved_at_utc": ts_utc.isoformat().replace("+00:00", "Z"),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def test_run_above_gate_scores_global_metar_stations_and_excludes_suspect(
+    tmp_path: Path,
+) -> None:
+    root, base_list_files, base_download = _e2e_workspace(tmp_path)
+    (root / "configs" / "regions" / "asia.yaml").write_text(
+        "\n".join(
+            [
+                "id: asia",
+                "timezone: Asia/Tokyo",
+                "history_start: 2024-01-01",
+                "stations:",
+                "  - id: beta",
+                "    name: Beta",
+                "    lat: 35.55",
+                "    lon: 139.78",
+                "    icao: RJTT",
+                "    timezone: Asia/Tokyo",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # Augment every forecast parquet with Beta lead 1 rows
+    days = _e2e_issue_days()
+    target_days: list[pd.Timestamp] = []
+    ref_days: list[pd.Timestamp] = []
+    for i, day in enumerate(days):
+        morning = i < E2E_MORNING_ISSUES
+        issue_time = pd.Timestamp(
+            f"{day.strftime('%Y-%m-%d')}T{'02:00:00' if morning else '15:00:00'}"
+        )
+        target = day + pd.Timedelta(days=1)
+        target_days.append(target)
+        # In Asia/Tokyo (+9): 02:00Z = 11:00 JST same day (ref = day - 1);
+        # 15:00Z = 00:00 JST next day (ref = day)
+        ref_days.append(day - pd.Timedelta(days=1 if morning else 0))
+
+        rel = (
+            Path("forecasts")
+            / day.strftime("%Y-%m-%d")
+            / f"openmeteo-ensemble_{day.strftime('%Y-%m-%d')}.parquet"
+        )
+        existing = pd.read_parquet(root / rel)
+        beta_rows = _e2e_forecast_frame(
+            [
+                dict(
+                    issue_time=issue_time,
+                    model="gfs_seamless",
+                    location="Beta",
+                    variable="t2m_max",
+                    time=target,
+                    lead_day=1,
+                    member=m,
+                    value=15.0,
+                    quality_flag="ok",
+                )
+                for m in range(5)
+            ]
+        )
+        pd.concat([existing, beta_rows], ignore_index=True).to_parquet(
+            root / rel, index=False
+        )
+
+    # Move ERA5 to HF global baseline with both Alfa and Beta
+    era5_alfa = pd.read_parquet(root / "data" / "raw" / "openmeteo-era5.parquet")
+    era5_beta = era5_alfa.copy()
+    era5_beta["location"] = "Beta"
+    hf_global_era5 = "baselines/openmeteo-era5-global.parquet"
+    hf_global_local = root / "hf_mirror" / hf_global_era5
+    hf_global_local.parent.mkdir(parents=True, exist_ok=True)
+    pd.concat([era5_alfa, era5_beta], ignore_index=True).to_parquet(
+        hf_global_local, index=False
+    )
+    (root / "data" / "raw" / "openmeteo-era5.parquet").unlink()
+
+    # Build regional METAR parquet: 14 target days ok + ref days ok + 1 suspect target day
+    suspect_day = target_days[-1]
+    ok_days = sorted({*target_days[:-1], *ref_days})
+    metar_rel = "observations/metar/asia/2026/beta.parquet"
+    metar_local = root / "hf_mirror" / metar_rel
+    metar_local.parent.mkdir(parents=True, exist_ok=True)
+    _beta_metar_raw_rows(ok_days, suspect_day, set(target_days)).to_parquet(
+        metar_local, index=False
+    )
+
+    def list_files() -> list[str]:
+        return [*base_list_files(), hf_global_era5, metar_rel]
+
+    def download(repo_id: str, repo_path: str) -> Path:
+        if repo_path in (hf_global_era5, metar_rel):
+            return root / "hf_mirror" / repo_path
+        return base_download(repo_id, repo_path)
+
+    code = run_above_gate(
+        GATE_ISSUE_DATES, list_files=list_files, download=download, root=root
+    )
+    assert code == 0
+
+    board = pd.read_csv(root / "results" / "verification" / "leaderboard.csv")
+    beta = board.loc[board["location"].eq("Beta") & board["model"].eq("gfs_seamless")].iloc[0]
+    assert beta["n_pairs"] == 14
+    assert beta["crps_raw"] == pytest.approx(1.0)
+    # Beta uses unadjusted ERA5 (10.0 vs 14.0 -> 4.0)
+    assert beta["crps_climatology"] == pytest.approx(4.0)
+    assert beta["crps_persistence"] == pytest.approx(4.0)
+
+    md_text = (root / "results" / "verification" / "leaderboard.md").read_text(
+        encoding="utf-8"
+    )
+    assert "unadjusted ERA5" in md_text
+
+
+def test_climatology_samples_allow_missing_adjustment_fallback_vs_strict() -> None:
+    era5 = pd.DataFrame(
+        {
+            "location": ["Alfa", "Beta"],
+            "variable": ["t2m_max", "t2m_max"],
+            "time": pd.to_datetime(["2020-07-01", "2020-07-01"]),
+            "value": [10.0, 12.0],
+        }
+    )
+    adjustment = pd.DataFrame(
+        {
+            "location": ["Alfa"],
+            "variable": ["t2m_max"],
+            "calendar_month": [7],
+            "mean_diff_smn_minus_era5": [2.0],
+        }
+    )
+    with pytest.raises(ValueError, match="Beta"):
+        climatology_samples(
+            era5,
+            adjustment,
+            "Beta",
+            "t2m_max",
+            "2026-07-01",
+            "2020-01-01",
+            "2020-12-31",
+            allow_missing_adjustment=False,
+        )
+    samples = climatology_samples(
+        era5,
+        adjustment,
+        "Beta",
+        "t2m_max",
+        "2026-07-01",
+        "2020-01-01",
+        "2020-12-31",
+        allow_missing_adjustment=True,
+    )
+    assert samples.tolist() == [12.0]
+
+
+def test_load_era5_reference_prefers_hf_global_and_overrides_stale_local(
+    tmp_path: Path,
+) -> None:
+    global_pq = tmp_path / "hf_global.parquet"
+    ar_pq = tmp_path / "hf_ar.parquet"
+    pd.DataFrame(
+        {
+            "source": ["openmeteo-era5", "openmeteo-era5"],
+            "location": ["Alfa", "Beta"],
+            "variable": ["t2m_max", "t2m_max"],
+            "time": pd.to_datetime(["2020-07-01", "2020-07-01"]),
+            "value": [11.0, 22.0],
+        }
+    ).to_parquet(global_pq, index=False)
+    pd.DataFrame(
+        {
+            "source": ["openmeteo-era5"],
+            "location": ["Alfa"],
+            "variable": ["t2m_max"],
+            "time": pd.to_datetime(["2020-07-01"]),
+            "value": [11.0],
+        }
+    ).to_parquet(ar_pq, index=False)
+
+    requested: list[str] = []
+
+    def fake_fetch(_repo: str, path: str) -> Path:
+        requested.append(path)
+        return global_pq if path == "baselines/openmeteo-era5-global.parquet" else ar_pq
+
+    region = {"stations": [{"name": "Alfa", "lat": -34.0, "lon": -58.0}]}
+
+    # Both HF baselines present -> prefers global over Argentina
+    df_global = load_era5_reference(
+        tmp_path,
+        region,
+        "2020-01-01",
+        "2020-12-31",
+        hf_paths=[
+            "baselines/openmeteo-era5.parquet",
+            "baselines/openmeteo-era5-global.parquet",
+        ],
+        fetch_hf=fake_fetch,
+    )
+    assert requested[-1] == "baselines/openmeteo-era5-global.parquet"
+    assert set(df_global["location"]) == {"Alfa", "Beta"}
+
+    # Global absent -> falls back to Argentina HF baseline without raising
+    df_ar = load_era5_reference(
+        tmp_path,
+        region,
+        "2020-01-01",
+        "2020-12-31",
+        hf_paths=["baselines/openmeteo-era5.parquet"],
+        fetch_hf=fake_fetch,
+    )
+    assert requested[-1] == "baselines/openmeteo-era5.parquet"
+    assert set(df_ar["location"]) == {"Alfa"}
+
+    # Stale Argentina-only local parquet overridden when expected_locations needs Beta
+    local_era5 = tmp_path / "data" / "raw" / "openmeteo-era5.parquet"
+    local_era5.parent.mkdir(parents=True, exist_ok=True)
+    pd.read_parquet(ar_pq).to_parquet(local_era5, index=False)
+    df_refreshed = load_era5_reference(
+        tmp_path,
+        region,
+        "2020-01-01",
+        "2020-12-31",
+        hf_paths=[
+            "baselines/openmeteo-era5.parquet",
+            "baselines/openmeteo-era5-global.parquet",
+        ],
+        fetch_hf=fake_fetch,
+        expected_locations={"Alfa", "Beta"},
+    )
+    assert requested[-1] == "baselines/openmeteo-era5-global.parquet"
+    assert set(df_refreshed["location"]) == {"Alfa", "Beta"}

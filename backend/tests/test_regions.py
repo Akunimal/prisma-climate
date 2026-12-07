@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from prisma.ingest.base import (
@@ -214,3 +215,48 @@ def test_openmeteo_parses_north_america_station() -> None:
     assert frame["location"].iloc[0] == st["name"]
     assert frame["lat"].iloc[0] == st["lat"]
     assert frame["lon"].iloc[0] == st["lon"]
+
+
+def test_load_all_regions_propagates_timezone_to_every_station() -> None:
+    global_reg = load_all_regions(ROOT)
+    assert len(global_reg["stations"]) == 132
+    missing = [s["name"] for s in global_reg["stations"] if not s.get("timezone")]
+    assert missing == []
+    ar_station = next(s for s in global_reg["stations"] if s.get("region") == "argentina")
+    assert ar_station["timezone"] == "America/Argentina/Cordoba"
+
+
+def test_load_all_regions_single_region_propagates_timezone_and_null_guard(
+    tmp_path: Path,
+) -> None:
+    reg_dir = tmp_path / "configs" / "regions"
+    reg_dir.mkdir(parents=True)
+    (reg_dir / "europe.yaml").write_text(
+        "\n".join(
+            [
+                "id: europe",
+                "name: Europe",
+                "timezone: Europe/London",
+                "history_start: 2024-01-01",
+                "stations:",
+                "  - id: egll",
+                "    name: London Heathrow",
+                "    lat: 51.47",
+                "    lon: -0.45",
+                "  - id: lemd",
+                "    name: Madrid Barajas",
+                "    lat: 40.47",
+                "    lon: -3.56",
+                "    timezone: null",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_all_regions(tmp_path)
+    assert loaded["id"] == "europe"
+    assert [s["timezone"] for s in loaded["stations"]] == [
+        "Europe/London",
+        "Europe/London",
+    ]
+    assert [s["region"] for s in loaded["stations"]] == ["europe", "europe"]
