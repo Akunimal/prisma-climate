@@ -786,3 +786,100 @@ def test_release_mode_requires_one_payload_and_a_tag(
     assert "--release-assets requires --release-tag" in err
 
     assert "not available yet" not in err
+
+
+def test_fetch_retries_transient_503_with_backoff(capture) -> None:
+    import requests
+
+    calls: list[str] = []
+    sleeps: list[float] = []
+    ok_bytes = make_zip("observaciones20261110.txt", OBSERVACIONES_TEXT)
+
+    class Fail503Response:
+        status_code = 503
+        headers = {"Content-Type": "text/html"}
+        content = b"Service Unavailable"
+
+        def raise_for_status(self) -> None:
+            raise requests.HTTPError("503 Server Error", response=self)  # type: ignore[arg-type]
+
+    class OkResponse:
+        status_code = 200
+        headers = {"Content-Type": "application/zip"}
+        content = ok_bytes
+
+        def raise_for_status(self) -> None:
+            return None
+
+    def fake_get(url: str, timeout: int):
+        calls.append(url)
+        assert timeout == 60
+        if len(calls) < 3:
+            return Fail503Response()
+        return OkResponse()
+
+    payload, meta = capture.fetch_payload(
+        "observaciones",
+        get=fake_get,
+        max_attempts=4,
+        retry_delay=2.0,
+        sleep=sleeps.append,
+    )
+    assert len(calls) == 3
+    assert sleeps == [2.0, 4.0]
+    assert payload == ok_bytes
+    assert meta == {"http_status": "200", "content_type": "application/zip"}
+
+
+def test_fetch_retries_connection_error_until_max_attempts(capture) -> None:
+    import requests
+
+    calls = 0
+    sleeps: list[float] = []
+
+    def fake_get(url: str, timeout: int):
+        nonlocal calls
+        calls += 1
+        raise requests.ConnectionError("transient reset")
+
+    with pytest.raises(requests.ConnectionError):
+        capture.fetch_payload(
+            "datohorario",
+            get=fake_get,
+            max_attempts=3,
+            retry_delay=1.5,
+            sleep=sleeps.append,
+        )
+    assert calls == 3
+    assert sleeps == [1.5, 3.0]
+
+
+def test_fetch_does_not_retry_non_retryable_404(capture) -> None:
+    import requests
+
+    calls = 0
+    sleeps: list[float] = []
+
+    class Fail404Response:
+        status_code = 404
+        headers = {"Content-Type": "text/plain"}
+        content = b"Not Found"
+
+        def raise_for_status(self) -> None:
+            raise requests.HTTPError("404 Not Found", response=self)  # type: ignore[arg-type]
+
+    def fake_get(url: str, timeout: int):
+        nonlocal calls
+        calls += 1
+        return Fail404Response()
+
+    with pytest.raises(requests.HTTPError):
+        capture.fetch_payload(
+            "regtemp",
+            get=fake_get,
+            max_attempts=3,
+            retry_delay=1.0,
+            sleep=sleeps.append,
+        )
+    assert calls == 1
+    assert sleeps == []

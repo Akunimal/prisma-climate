@@ -87,6 +87,21 @@ def missing_days(archived: set[date], last: date) -> list[date]:
     return sorted(expected - archived)
 
 
+def split_pending_latest(
+    missing: list[date],
+    last_smn: date,
+    now: datetime,
+    grace_before_hour: int | None,
+) -> tuple[list[date], bool]:
+    """Separate yesterday from hard gaps when inside the local publication grace window."""
+    if grace_before_hour is None or not missing:
+        return missing, False
+    local_hour = now.astimezone(LOCAL_TZ).hour
+    if local_hour < grace_before_hour and last_smn in missing:
+        return [d for d in missing if d < last_smn], True
+    return missing, False
+
+
 def load_active_metar_regions(sources_yaml_path: Path) -> list[str]:
     """Return active non-Argentina METAR region names from configs/sources.yaml."""
     if not sources_yaml_path.is_file():
@@ -283,7 +298,20 @@ def main(
         action="store_true",
         help="skip METAR observation check",
     )
+    parser.add_argument(
+        "--smn-grace-before-hour",
+        type=int,
+        default=None,
+        help=(
+            "Argentina local hour (0-23) before which an absent latest completed "
+            "local day is reported as pending instead of failing"
+        ),
+    )
     args = parser.parse_args(argv)
+
+    if args.smn_grace_before_hour is not None and not 0 <= args.smn_grace_before_hour <= 23:
+        print("--smn-grace-before-hour must be between 0 and 23", file=sys.stderr)
+        return 2
 
     if args.now is not None:
         now = datetime.strptime(args.now, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
@@ -337,16 +365,26 @@ def main(
                 print(f"{dato}: no archived day yet; nothing to compare")
                 continue
             missing = missing_days(archived, last_smn)
-            if missing:
+            hard_missing, pending_latest = split_pending_latest(
+                missing, last_smn, now, args.smn_grace_before_hour
+            )
+            if pending_latest:
+                local_hour = now.astimezone(LOCAL_TZ).hour
+                print(
+                    f"{dato}: PENDING {last_smn.isoformat()} "
+                    f"(local hour {local_hour:02d} < {args.smn_grace_before_hour:02d}:00 "
+                    f"{LOCAL_TZ.key} grace cutoff; later slot will retry)"
+                )
+            if hard_missing:
                 print(
                     f"{dato}: MISSING "
-                    + ", ".join(d.isoformat() for d in missing)
+                    + ", ".join(d.isoformat() for d in hard_missing)
                     + f" (first archived {min(archived).isoformat()} .. latest completed "
                     f"{last_smn.isoformat()})",
                     file=sys.stderr,
                 )
                 failures += 1
-            else:
+            elif not pending_latest:
                 print(
                     f"{dato}: no missing day between {min(archived).isoformat()} "
                     f"and {last_smn.isoformat()}"

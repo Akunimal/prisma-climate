@@ -129,12 +129,12 @@ jobs:
         if: always()
         # Lists the archived local dates under observations/smn/{datohorario,
         # observaciones}/ and fails when any day between the first archived date
-        # and the latest completed local day is absent. It never repairs
-        # anything and never blocks the upload steps above — a missed day has no
-        # backfill (the endpoints ignore fecha), so a silent gap becomes a red
-        # run instead. Limits: it only speaks when a run actually starts (a
-        # schedule GitHub never fires produces no report at all), and days
-        # before the archive's first capture are out of scope by construction.
+        # and the latest completed local day is absent. Before 12:00 ART
+        # (15:00 UTC), an absent yesterday alone is reported as PENDING rather
+        # than failing early-morning/delayed slots while SMN has not yet
+        # populated the daily file; any older gap or any gap after 12:00 ART
+        # still fails the run.
         run: >
           uv run --project backend --with huggingface_hub
           python scripts/check_observation_gaps.py
+          --smn-grace-before-hour 12

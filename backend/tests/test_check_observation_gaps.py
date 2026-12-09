@@ -289,3 +289,95 @@ def test_main_metar_offline_with_injected_tree(tmp_path: Path, gaps) -> None:
 def test_main_requires_the_repo_variable(monkeypatch, gaps) -> None:
     monkeypatch.delenv("HF_DATASET_REPO", raising=False)
     assert gaps.main([]) == 2
+
+
+def test_main_treats_yesterday_as_pending_before_local_grace_hour(
+    tmp_path: Path, monkeypatch, gaps, capsys
+) -> None:
+    monkeypatch.setenv("HF_DATASET_REPO", "Akunimal/prisma-climate")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    _fake_hub(
+        monkeypatch,
+        [
+            "observations/smn/datohorario/2026-11-11/datohorario.zip",
+            "observations/smn/datohorario/2026-11-12/datohorario.zip",
+            "observations/smn/observaciones/2026-11-11/observaciones.zip",
+            "observations/smn/observaciones/2026-11-12/observaciones.zip",
+        ],
+    )
+    # 2026-11-14 06:25 UTC = 03:25 ART (< 12:00 ART), so 2026-11-13 is pending, not lost.
+    code = gaps.main(
+        [
+            "--out",
+            str(tmp_path),
+            "--now",
+            "2026-11-14T06:25:00Z",
+            "--skip-metar",
+            "--smn-grace-before-hour",
+            "12",
+        ]
+    )
+    assert code == 0
+    captured = capsys.readouterr()
+    assert "PENDING 2026-11-13" in captured.out
+    assert "MISSING" not in captured.err
+
+
+def test_main_still_fails_for_older_gap_even_before_local_grace_hour(
+    tmp_path: Path, monkeypatch, gaps, capsys
+) -> None:
+    monkeypatch.setenv("HF_DATASET_REPO", "Akunimal/prisma-climate")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    _fake_hub(
+        monkeypatch,
+        [
+            "observations/smn/datohorario/2026-11-11/datohorario.zip",
+            "observations/smn/observaciones/2026-11-11/observaciones.zip",
+        ],
+    )
+    # 2026-11-14 06:25 UTC = 03:25 ART: 2026-11-13 is pending, but 2026-11-12 is genuinely lost.
+    code = gaps.main(
+        [
+            "--out",
+            str(tmp_path),
+            "--now",
+            "2026-11-14T06:25:00Z",
+            "--skip-metar",
+            "--smn-grace-before-hour",
+            "12",
+        ]
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "MISSING 2026-11-12" in captured.err
+
+
+def test_main_fails_for_yesterday_after_local_grace_hour(
+    tmp_path: Path, monkeypatch, gaps, capsys
+) -> None:
+    monkeypatch.setenv("HF_DATASET_REPO", "Akunimal/prisma-climate")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    _fake_hub(
+        monkeypatch,
+        [
+            "observations/smn/datohorario/2026-11-11/datohorario.zip",
+            "observations/smn/datohorario/2026-11-12/datohorario.zip",
+            "observations/smn/observaciones/2026-11-11/observaciones.zip",
+            "observations/smn/observaciones/2026-11-12/observaciones.zip",
+        ],
+    )
+    # 2026-11-14 19:09 UTC = 16:09 ART (>= 12:00 ART), so missing 2026-11-13 must fail.
+    code = gaps.main(
+        [
+            "--out",
+            str(tmp_path),
+            "--now",
+            "2026-11-14T19:09:00Z",
+            "--skip-metar",
+            "--smn-grace-before-hour",
+            "12",
+        ]
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "MISSING 2026-11-13" in captured.err

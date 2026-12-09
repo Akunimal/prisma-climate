@@ -59,6 +59,7 @@ import json
 import os
 import re
 import sys
+import time
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime
@@ -70,6 +71,9 @@ import requests
 SMN_HOST = "ssl.smn.gob.ar"
 BASE_URL = f"https://{SMN_HOST}/dpd/zipopendata.php?dato="
 TIMEOUT = 60
+RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+DEFAULT_MAX_ATTEMPTS = 4
+DEFAULT_RETRY_DELAY = 2.0
 
 DAILY_DATOS = ("datohorario", "observaciones")
 ALL_DATOS = ("regtemp", "datohorario", "observaciones")
@@ -119,24 +123,43 @@ def url_for(dato: str) -> str:
 
 
 def fetch_payload(
-    dato: str, *, get: Callable[..., requests.Response] = requests.get
+    dato: str,
+    *,
+    get: Callable[..., requests.Response] = requests.get,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    retry_delay: float = DEFAULT_RETRY_DELAY,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> tuple[bytes, dict[str, str]]:
     """Plain GET with default headers against ssl.smn.gob.ar only.
 
-    Returns the body plus the response metadata the failure diagnostics need
-    (HTTP status and content type), so an unparseable payload can be judged
-    from the run log alone.
+    Retries transient HTTP 429/5xx and connection/timeout errors with
+    exponential backoff. Returns the body plus response metadata for failure
+    diagnostics.
     """
     url = url_for(dato)
     if urlsplit(url).hostname != SMN_HOST:
         raise ValueError(f"refusing to fetch {url}: only {SMN_HOST} is allowed")
-    response = get(url, timeout=TIMEOUT)
-    response.raise_for_status()
-    meta = {
-        "http_status": str(response.status_code),
-        "content_type": response.headers.get("Content-Type", ""),
-    }
-    return response.content, meta
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = get(url, timeout=TIMEOUT)
+            response.raise_for_status()
+            meta = {
+                "http_status": str(response.status_code),
+                "content_type": response.headers.get("Content-Type", ""),
+            }
+            return response.content, meta
+        except requests.RequestException as exc:
+            is_http = isinstance(exc, requests.HTTPError)
+            status = exc.response.status_code if is_http and exc.response is not None else None
+            if (is_http and status not in RETRYABLE_STATUS_CODES) or attempt == max_attempts:
+                raise
+            wait = retry_delay * (2 ** (attempt - 1))
+            print(
+                f"{dato}: attempt {attempt}/{max_attempts} failed ({exc}); retrying in {wait:.1f}s",
+                file=sys.stderr,
+            )
+            sleep(wait)
+    raise AssertionError("unreachable")
 
 
 def read_member(payload: bytes) -> tuple[str, str]:
