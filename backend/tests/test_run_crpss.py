@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -281,3 +282,125 @@ def test_evaluate_rolling_skips_all_nan_tmin_column() -> None:
     corrected["tmin_c"] = np.nan
     cells = evaluate_rolling(corrected, obs, [st], leads=[1])
     assert set(cells["variable"]) == {"t2m_max"}
+
+
+def test_rolling_train_dates_respects_eastern_and_western_timezones() -> None:
+    all_dates = [date(2026, 1, 1) + timedelta(days=i) for i in range(10)]
+    issue = date(2026, 1, 5)
+    # lead=1:
+    # - Pacific/Auckland (UTC+13): V = t + 1 ends at 11:00Z on V.
+    #   For t = Jan 3 -> V = Jan 4 ends at Jan 4 11:00Z <= Jan 5 00:00Z (eligible!)
+    auck = rolling_train_dates(all_dates, 1, issue, tz_name="Pacific/Auckland")
+    assert date(2026, 1, 3) in auck
+    assert date(2026, 1, 4) not in auck  # V = Jan 5 ends Jan 5 11Z > Jan 5 00Z
+
+    # - America/Argentina/Buenos_Aires (UTC-3): V = t + 1 ends at 03:00Z on V + 1.
+    #   For t = Jan 3 -> V = Jan 4 ends at Jan 5 03:00Z > Jan 5 00:00Z (NOT eligible!)
+    ar = rolling_train_dates(all_dates, 1, issue, tz_name="America/Argentina/Buenos_Aires")
+    assert date(2026, 1, 2) in ar
+    assert date(2026, 1, 3) not in ar
+
+    # - Pacific/Honolulu (UTC-10): V = t + 1 ends at 10:00Z on V + 1.
+    hnl = rolling_train_dates(all_dates, 1, issue, tz_name="Pacific/Honolulu")
+    assert date(2026, 1, 2) in hnl
+    assert date(2026, 1, 3) not in hnl
+
+
+def test_evaluate_rolling_global_multi_region_with_sparse_station() -> None:
+    from prisma.hindcast.gefs import GLOBAL_CACHE_RULE, StationPoint
+
+    stations = [
+        StationPoint(
+            "auckland_intl", -37.0, 174.8, timezone="Pacific/Auckland", region="oceania"
+        ),
+        StationPoint(
+            "london_heathrow", 51.5, -0.5, timezone="Europe/London", region="europe"
+        ),
+        StationPoint(
+            "port_moresby", -9.4, 147.2, timezone="Pacific/Port_Moresby", region="oceania"
+        ),
+    ]
+    loc_map = {
+        "auckland_intl": "Auckland International",
+        "london_heathrow": "London Heathrow",
+        "port_moresby": "Port Moresby Jacksons International",
+    }
+    start = date(2026, 1, 1)
+    dates = [start + timedelta(days=i) for i in range(25)]
+    rng = np.random.default_rng(11)
+    cache_rows = []
+    obs_rows = []
+    for i, d in enumerate(dates):
+        truth = 20.0 + 3.0 * np.sin(i / 5.0)
+        for st in stations:
+            vals = truth + 2.0 + rng.normal(0.0, 0.8, size=len(MEMBERS))
+            for m, v in zip(MEMBERS, vals, strict=True):
+                cache_rows.append(
+                    {
+                        "issue_date": d.isoformat(),
+                        "lead_day": 1,
+                        "member": m,
+                        "station_id": st.station_id,
+                        "value_c": float(v),
+                        "layout": "modern_ap5",
+                        "key": f"k_{d.isoformat()}",
+                        "rule": GLOBAL_CACHE_RULE,
+                        "tmin_c": np.nan,
+                    }
+                )
+            if st.station_id != "port_moresby":
+                obs_rows.append(
+                    {
+                        "location": loc_map[st.station_id],
+                        "variable": "t2m_max",
+                        "time": (d + timedelta(days=1)).isoformat(),
+                        "value": float(truth + rng.normal(0.0, 0.3)),
+                    }
+                )
+
+    cells = evaluate_rolling(
+        pd.DataFrame(cache_rows),
+        pd.DataFrame(obs_rows),
+        stations,
+        leads=[1],
+        cache_rule=GLOBAL_CACHE_RULE,
+        station_locations=loc_map,
+    )
+    assert set(cells["region"]) == {"oceania", "europe"}
+    by_sid = cells.set_index("station_id")
+    assert bool(by_sid.loc["port_moresby", "insufficient"]) is True
+    assert np.isnan(by_sid.loc["port_moresby", "crpss_emos_vs_raw"])
+    assert bool(by_sid.loc["auckland_intl", "insufficient"]) is False
+    assert bool(by_sid.loc["london_heathrow", "insufficient"]) is False
+    assert by_sid.loc["auckland_intl", "crpss_emos_vs_raw"] > 0.0
+    assert by_sid.loc["london_heathrow", "crpss_emos_vs_raw"] > 0.0
+
+
+def test_global_outputs_land_in_isolated_hindcast_global_dir(tmp_path: Path) -> None:
+    from prisma.calibrate.run_crpss import GLOBAL_OUT_DIR_REL, write_outputs
+
+    cells = pd.DataFrame(
+        [
+            {
+                "label": "hindcast",
+                "region": "europe",
+                "station_id": "london_heathrow",
+                "variable": "t2m_max",
+                "lead_day": 1,
+                "n_train": 15.0,
+                "n_eval": 12,
+                "insufficient": False,
+                "crps_raw": 1.8,
+                "crps_emos": 1.2,
+                "crps_qm": 1.4,
+                "crpss_emos_vs_raw": 0.3333,
+                "crpss_qm_vs_raw": 0.2222,
+            }
+        ]
+    )
+    meta = {"label": "hindcast", "retrieved_at": "2026-12-09T00:00:00Z", "scope": "global"}
+    paths = write_outputs(
+        tmp_path, cells, meta, mode="global_smoke", out_dir_rel=GLOBAL_OUT_DIR_REL
+    )
+    assert all(p.parent == tmp_path / "results" / "hindcast_global" for p in paths)
+    assert not (tmp_path / "results" / "hindcast").exists()

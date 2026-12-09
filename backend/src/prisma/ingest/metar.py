@@ -17,8 +17,8 @@ import io
 import logging
 import re
 from collections import defaultdict
-from collections.abc import Callable
-from datetime import UTC, datetime
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -158,28 +158,47 @@ def fetch_awc_batch(
     return all_reports
 
 
-def parse_iem_csv(csv_text: str) -> list[dict[str, Any]]:
+def iem_query_station_id(icao: str) -> str:
+    """Translate 4-letter CONUS ICAO (Kxxx) to IEM ASOS 3-letter station id."""
+    code = icao.strip().upper()
+    if len(code) == 4 and code.startswith("K") and code.isalpha():
+        return code[1:]
+    return code
+
+
+def parse_iem_csv(
+    csv_text: str,
+    *,
+    station_id_map: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
     """Convert IEM ASOS CSV text into standardized observation dictionaries."""
     reports: list[dict[str, Any]] = []
     reader = csv.DictReader(io.StringIO(csv_text))
     for row in reader:
-        # IEM valid timestamp is ISO format in UTC
+        # IEM valid timestamp is ISO format in UTC (often without trailing Z)
         valid_str = row.get("valid")
         if not valid_str:
             continue
         try:
             dt = datetime.fromisoformat(valid_str.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
         except ValueError:
             continue
 
-        station = row.get("station", "").strip()
+        raw_station = row.get("station", "").strip()
+        station = station_id_map.get(raw_station, raw_station) if station_id_map else raw_station
         raw_ob = row.get("metar", "")
 
         tmpc_raw = row.get("tmpc")
-        numeric_temp = float(tmpc_raw) if tmpc_raw and tmpc_raw != "null" else None
+        numeric_temp = (
+            float(tmpc_raw) if tmpc_raw and tmpc_raw not in ("null", "M", "") else None
+        )
 
         p01m_raw = row.get("p01m")
-        numeric_p01 = float(p01m_raw) if p01m_raw and p01m_raw != "null" else None
+        numeric_p01 = (
+            float(p01m_raw) if p01m_raw and p01m_raw not in ("null", "M", "") else None
+        )
 
         reports.append(
             {
@@ -191,6 +210,97 @@ def parse_iem_csv(csv_text: str) -> list[dict[str, Any]]:
             }
         )
     return reports
+
+
+def fetch_iem_history(
+    stations: Sequence[Mapping[str, Any]],
+    start_date: date,
+    end_date: date,
+    *,
+    batch_size: int = 6,
+    day_convention: str = "local_calendar",
+    session: requests.Session | None = None,
+    get_fn: Callable[..., requests.Response] | None = None,
+    timeout: int = 120,
+) -> pd.DataFrame:
+    """Fetch historical METARs from IEM ASOS and aggregate daily station records."""
+    cols = [
+        "variable",
+        "location",
+        "lat",
+        "lon",
+        "time",
+        "value",
+        "quality_flag",
+        "station_id",
+        "region",
+    ]
+    valid_stations = [dict(s) for s in stations if "icao" in s]
+    if not valid_stations:
+        return pd.DataFrame(columns=cols)
+
+    if session is None and get_fn is None:
+        session = create_resilient_session()
+    getter = session.get if session is not None else (get_fn or requests.get)
+    headers = {"User-Agent": USER_AGENT}
+
+    query_end = end_date + timedelta(days=1)
+    all_reports: list[dict[str, Any]] = []
+    for i in range(0, len(valid_stations), batch_size):
+        batch = valid_stations[i : i + batch_size]
+        station_id_map: dict[str, str] = {}
+        query_ids: list[str] = []
+        for s in batch:
+            icao = str(s["icao"]).strip().upper()
+            qid = iem_query_station_id(icao)
+            station_id_map[qid] = icao
+            query_ids.append(qid)
+        params = {
+            "station": query_ids,
+            "data": ["tmpc", "p01m", "metar"],
+            "year1": start_date.year,
+            "month1": start_date.month,
+            "day1": start_date.day,
+            "year2": query_end.year,
+            "month2": query_end.month,
+            "day2": query_end.day,
+            "tz": "Etc/UTC",
+            "format": "onlycomma",
+            "latlon": "no",
+            "elev": "no",
+            "missing": "null",
+            "trace": "0.0001",
+            "direct": "no",
+            "report_type": ["3", "4"],
+        }
+        resp = getter(IEM_BASE_URL, params=params, headers=headers, timeout=timeout)
+        resp.raise_for_status()
+        all_reports.extend(parse_iem_csv(resp.text, station_id_map=station_id_map))
+
+    by_icao: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rep in all_reports:
+        by_icao[str(rep["icaoId"])].append(rep)
+
+    all_rows: list[dict[str, Any]] = []
+    start_iso, end_iso = start_date.isoformat(), end_date.isoformat()
+    for station in valid_stations:
+        icao = str(station["icao"]).strip().upper()
+        rows = aggregate_daily_records(
+            by_icao.get(icao, []),
+            station,
+            day_convention=day_convention,
+        )
+        sid = str(station.get("id", ""))
+        reg = str(station.get("region", ""))
+        for r in rows:
+            if start_iso <= r["time"] <= end_iso:
+                r["station_id"] = sid
+                r["region"] = reg
+                all_rows.append(r)
+
+    if not all_rows:
+        return pd.DataFrame(columns=cols)
+    return pd.DataFrame(all_rows)
 
 
 def aggregate_daily_records(

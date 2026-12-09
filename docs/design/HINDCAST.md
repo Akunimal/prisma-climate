@@ -193,3 +193,12 @@ satisfy the Phase 2 gate “calibrated vs **raw ensemble**”.
 - [x] Negative or partial results reported with equal prominence
 - [x] `issue_time` (00Z) and UTC stratum recorded on every cell
 - [x] Member 80 % rule and `MIN_SAMPLE = 10` unchanged
+
+## 11. Global extension (`localday-tz-v1`, 2026-12-09)
+
+Extended to all 8 active regions (132 stations, 94 distinct IANA timezones) under `docs/EVALUATION_PROTOCOL.md` amendment `2026-12-09`:
+
+- **7-file union fetch (`fetch_member_local_day_global`):** Because each GEFS GRIB slice is global, `gefs.py` computes the union of all 6-hour `TMAX` file hours needed across all 132 stations' local days (`7` distinct files per `(issue, member, lead)` for `leads = 1, 3, 7, 10, 14`), downloads each file's `.idx` + Range slice once, and samples all stations needing that period in memory.
+- **`f384` ceiling & lead 14:** GEFS `00Z` terminates at `f384`. At `lead = 15`, stations in `UTC-7..UTC-10` drop to 2 complete 6-hour periods inside `f384` (`372-378`, `378-384`), truncating afternoon maxima; global hindcast therefore uses `leads = (1, 3, 7, 10, 14)` where all 132 stations have `>= 3` periods on all 365 days (including DST transitions).
+- **Historical global observations:** Non-Argentina stations use IEM ASOS (`fetch_iem_history` in `prisma.ingest.metar`), fixing naive UTC timestamp parsing (`tzinfo=UTC`), mapping US CONUS `Kxxx -> xxx` for IEM queries, and keeping `quality_flag == "ok"` days only. Argentina stations use the SMN `regtemp` capture (`local_calendar`).
+- **Isolation:** Global hindcast outputs write to `results/hindcast_global/` (`data/cache/hindcast/gefs_tmax_global.parquet`), leaving `results/hindcast/` and `data/skill.json` untouched.

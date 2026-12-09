@@ -300,3 +300,102 @@ def test_fetch_awc_batch_session_and_resilience() -> None:
     reports = fetch_awc_batch(["OK1"], hours=24, session=mock_session)
     assert len(reports) == 1
     assert reports[0]["icaoId"] == "OK1"
+
+
+def test_parse_iem_csv_treats_naive_valid_as_utc_and_remaps_stations() -> None:
+    from datetime import UTC, datetime
+
+    csv_sample = (
+        "station,valid,tmpc,p01m,metar\n"
+        "JFK,2026-11-01 00:00,14.5,0.0,KJFK 010000Z 15/10\n"
+        "JFK,2026-11-01 01:00,M,null,KJFK 010100Z\n"
+    )
+    reports = parse_iem_csv(csv_sample, station_id_map={"JFK": "KJFK"})
+    assert len(reports) == 2
+    assert reports[0]["icaoId"] == "KJFK"
+    expected_ts = int(datetime(2026, 11, 1, 0, 0, tzinfo=UTC).timestamp())
+    assert reports[0]["obsTime"] == expected_ts
+    assert reports[1]["temp"] is None
+    assert reports[1]["precip"] is None
+
+
+def test_iem_query_station_id_strips_conus_k_only() -> None:
+    from prisma.ingest.metar import iem_query_station_id
+
+    assert iem_query_station_id("KJFK") == "JFK"
+    assert iem_query_station_id("KLAX") == "LAX"
+    assert iem_query_station_id("SCEL") == "SCEL"
+    assert iem_query_station_id("EHAM") == "EHAM"
+    assert iem_query_station_id("RJTT") == "RJTT"
+    assert iem_query_station_id("CYYZ") == "CYYZ"
+
+
+def test_fetch_iem_history_batches_and_aggregates_us_and_intl() -> None:
+    from datetime import date
+
+    from prisma.ingest.metar import fetch_iem_history
+
+    stations = [
+        {
+            "id": "new_york_jfk",
+            "name": "New York JFK International",
+            "icao": "KJFK",
+            "lat": 40.6413,
+            "lon": -73.7781,
+            "timezone": "America/New_York",
+        },
+        {
+            "id": "santiago_pudahuel",
+            "name": "Santiago Pudahuel",
+            "icao": "SCEL",
+            "lat": -33.393,
+            "lon": -70.786,
+            "timezone": "America/Santiago",
+        },
+    ]
+
+    # Build 24 UTC hours for 2026-11-01 (both stations get >=20h on 2026-11-01 local)
+    lines = ["station,valid,tmpc,p01m,metar"]
+    for h in range(24):
+        ts = f"2026-11-01 {h:02d}:00"
+        lines.append(f"JFK,{ts},{10.0 + h * 0.5:.1f},0.0,KJFK {h:02d}00Z")
+        lines.append(f"SCEL,{ts},{15.0 + h * 0.4:.1f},0.0,SCEL {h:02d}00Z")
+    for h in range(6):
+        ts = f"2026-11-02 {h:02d}:00"
+        lines.append(f"JFK,{ts},{10.0 + h:.1f},0.0,KJFK {h:02d}00Z")
+        lines.append(f"SCEL,{ts},{15.0 + h:.1f},0.0,SCEL {h:02d}00Z")
+    csv_body = "\n".join(lines) + "\n"
+
+    seen_params: list[dict] = []
+
+    def fake_get(url: str, *, params: dict, headers: dict, timeout: int):
+        seen_params.append(dict(params))
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.text = csv_body
+        resp.raise_for_status.return_value = None
+        return resp
+
+    frame = fetch_iem_history(
+        stations,
+        date(2026, 11, 1),
+        date(2026, 11, 1),
+        get_fn=fake_get,
+    )
+    assert len(seen_params) == 1
+    assert seen_params[0]["station"] == ["JFK", "SCEL"]
+    assert seen_params[0]["tz"] == "Etc/UTC"
+    assert seen_params[0]["report_type"] == ["3", "4"]
+    assert not frame.empty
+    jfk_tmax = frame[
+        (frame["location"] == "New York JFK International")
+        & (frame["variable"] == "t2m_max")
+        & (frame["time"] == "2026-11-01")
+    ]
+    scel_tmax = frame[
+        (frame["location"] == "Santiago Pudahuel")
+        & (frame["variable"] == "t2m_max")
+        & (frame["time"] == "2026-11-01")
+    ]
+    assert len(jfk_tmax) == 1 and jfk_tmax["quality_flag"].iloc[0] == "ok"
+    assert len(scel_tmax) == 1 and scel_tmax["quality_flag"].iloc[0] == "ok"

@@ -39,7 +39,7 @@ import argparse
 import json
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -48,17 +48,20 @@ import numpy as np
 import pandas as pd
 
 from ..hindcast.gefs import (
+    GLOBAL_CACHE_RULE,
     HINDCAST_LABEL,
     LEAD_DAYS_DEFAULT,
     MEMBERS,
     PROVIDER,
     StationPoint,
     fetch_member_local_day,
+    fetch_member_local_day_global,
     hindcast_metadata,
     issue_dates_between,
+    local_day_utc_bounds,
     split_train_eval,
 )
-from ..ingest.base import find_repo_root, load_yaml
+from ..ingest.base import find_repo_root, load_all_regions, load_yaml
 from ..verify.metrics import crps_ensemble, crpss
 from .emos import MIN_TRAINING, fit_emos_gaussian
 from .quantile_mapping import fit_quantile_mapping
@@ -75,8 +78,11 @@ ROLLING_WINDOW = 45
 # rule are the Run B forecast values; legacy single-message rows (Run A)
 # keep rule NaN in the same cache file and are never scored by evaluate_*.
 CACHE_RULE = "localday-3p-v1"
+GLOBAL_LEADS_DEFAULT = (1, 3, 7, 10, 14)
 OUT_DIR_REL = Path("results") / "hindcast"
+GLOBAL_OUT_DIR_REL = Path("results") / "hindcast_global"
 CACHE_REL = Path("data") / "cache" / "hindcast"
+IEM_CACHE_REL = CACHE_REL / "iem_metar_global.parquet"
 REGTEMP_REL = Path("data") / "smn_probe" / "regtemp" / "registro_temperatura365d_smn.txt"
 CATALOGUE_REL = Path("data") / "smn_probe" / "estaciones" / "estaciones_smn.txt"
 REGION_REL = Path("configs") / "regions" / "argentina.yaml"
@@ -88,6 +94,36 @@ def load_stations(root: Path) -> list[StationPoint]:
         StationPoint(station_id=str(s["id"]), lat=float(s["lat"]), lon=float(s["lon"]))
         for s in region["stations"]
     ]
+
+
+def load_global_stations(root: Path, *, include_argentina: bool = True) -> list[StationPoint]:
+    """Load vetted stations across all active regions with IANA timezones."""
+    all_regions = load_all_regions(root)
+    out: list[StationPoint] = []
+    for s in all_regions.get("stations", []):
+        reg = str(s.get("region", "argentina"))
+        if not include_argentina and reg == "argentina":
+            continue
+        out.append(
+            StationPoint(
+                station_id=str(s["id"]),
+                lat=float(s["lat"]),
+                lon=float(s["lon"]),
+                timezone=str(s.get("timezone", "UTC")),
+                region=reg,
+            )
+        )
+    return out
+
+
+def global_station_locations(root: Path, *, include_argentina: bool = True) -> dict[str, str]:
+    """Map station_id -> human-readable location name across configured regions."""
+    all_regions = load_all_regions(root)
+    return {
+        str(s["id"]): str(s["name"])
+        for s in all_regions.get("stations", [])
+        if include_argentina or str(s.get("region", "argentina")) != "argentina"
+    }
 
 
 def load_observations(root: Path) -> pd.DataFrame:
@@ -113,6 +149,31 @@ def load_observations(root: Path) -> pd.DataFrame:
     if frame.empty:
         raise ValueError("no resolved station-days in regtemp capture")
     return frame
+
+
+def load_global_observations(
+    root: Path,
+    *,
+    iem_parquet: Path | None = None,
+    include_argentina: bool = True,
+) -> pd.DataFrame:
+    """Load quality-ok global observations (IEM METAR + optional SMN regtemp)."""
+    iem_path = iem_parquet if iem_parquet is not None else root / IEM_CACHE_REL
+    if not iem_path.is_file():
+        raise FileNotFoundError(
+            f"global IEM METAR cache missing: {iem_path} "
+            "(run scripts/fetch_iem_hindcast_obs.py first)"
+        )
+    iem = pd.read_parquet(iem_path)
+    if not iem.empty and "quality_flag" in iem.columns:
+        iem = iem[iem["quality_flag"] == "ok"].copy()
+    frames = [iem[["location", "variable", "time", "value"]]] if not iem.empty else []
+    if include_argentina:
+        smn = load_observations(root)
+        frames.append(smn[["location", "variable", "time", "value"]])
+    if not frames:
+        raise ValueError("no valid global observations found")
+    return pd.concat(frames, ignore_index=True)
 
 
 def obs_lookup(frame: pd.DataFrame) -> dict[tuple[str, str, date], float]:
@@ -235,12 +296,12 @@ def run_synthetic() -> dict[str, Any]:
     return {"metadata": meta, "cells": df.to_dict(orient="records")}
 
 
-def _cache_path(root: Path) -> Path:
-    return root / CACHE_REL / "gefs_tmax_station.parquet"
+def _cache_path(root: Path, filename: str = "gefs_tmax_station.parquet") -> Path:
+    return root / CACHE_REL / filename
 
 
-def load_cache(root: Path) -> pd.DataFrame:
-    path = _cache_path(root)
+def load_cache(root: Path, filename: str = "gefs_tmax_station.parquet") -> pd.DataFrame:
+    path = _cache_path(root, filename)
     if path.is_file():
         return pd.read_parquet(path)
     return pd.DataFrame(
@@ -258,20 +319,22 @@ def load_cache(root: Path) -> pd.DataFrame:
     )
 
 
-def save_cache(root: Path, frame: pd.DataFrame) -> None:
-    path = _cache_path(root)
+def save_cache(
+    root: Path, frame: pd.DataFrame, filename: str = "gefs_tmax_station.parquet"
+) -> None:
+    path = _cache_path(root, filename)
     path.parent.mkdir(parents=True, exist_ok=True)
     frame.to_parquet(path, index=False)
 
 
-def _rule_filter(cache: pd.DataFrame) -> pd.DataFrame:
-    """Keep only the corrected local-day rows (Run B scoring input)."""
+def _rule_filter(cache: pd.DataFrame, rule: str = CACHE_RULE) -> pd.DataFrame:
+    """Keep only rows matching ``rule``."""
     if "rule" not in cache.columns:
         return cache
-    selected = cache[cache["rule"] == CACHE_RULE]
+    selected = cache[cache["rule"] == rule]
     if selected.empty:
         raise ValueError(
-            f"cache has no rows for rule {CACHE_RULE!r} — fetch the "
+            f"cache has no rows for rule {rule!r} — fetch the "
             "local-day window before scoring"
         )
     return selected
@@ -286,22 +349,19 @@ def fetch_window(
     refresh: bool = False,
     progress: bool = True,
     max_workers: int = 8,
+    cache_filename: str = "gefs_tmax_station.parquet",
+    cache_rule: str = CACHE_RULE,
+    fetch_fn: Any = fetch_member_local_day,
 ) -> pd.DataFrame:
     """Fetch (or reuse cache) member × station values for the window.
 
-    Rows carry ``rule = CACHE_RULE`` (local-day t2m_max in ``value_c``).
-    TMIN messages are not fetched (``tmin_c`` stays NaN) — Run B scores
-    ``t2m_max`` only (amendment 2026-11-15 §5). Legacy single-message
-    rows with rule NaN stay in the file untouched, so only slots the
-    corrected mapping needs are downloaded and Run A remains reproducible.
+    Rows carry ``rule = cache_rule`` (local-day t2m_max in ``value_c``).
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    # --refresh re-fetches the corrected-rule rows only; legacy Run A rows
-    # (rule NaN) are never dropped, so diagnose_emos keeps reproducing Run A.
-    cache = load_cache(root)
+    cache = load_cache(root, cache_filename)
     if refresh and not cache.empty and "rule" in cache.columns:
-        cache = cache[cache["rule"] != CACHE_RULE].reset_index(drop=True)
+        cache = cache[cache["rule"] != cache_rule].reset_index(drop=True)
     have = set()
     if not cache.empty:
         rules = (
@@ -333,7 +393,7 @@ def fetch_window(
                 needed = [
                     st
                     for st in stations
-                    if (issue, lead, member, st.station_id, CACHE_RULE) not in have
+                    if (issue, lead, member, st.station_id, cache_rule) not in have
                 ]
                 if needed:
                     jobs.append((issue, lead, member, needed))
@@ -349,7 +409,7 @@ def fetch_window(
         last_exc: Exception | None = None
         for attempt in range(3):
             try:
-                fc = fetch_member_local_day(issue, member, lead, needed)
+                fc = fetch_fn(issue, member, lead, needed)
                 break
             except Exception as exc:  # flaky S3 must not kill the whole run
                 last_exc = exc
@@ -370,7 +430,7 @@ def fetch_window(
                 "value_c": val,
                 "layout": fc.layout,
                 "key": fc.key,
-                "rule": CACHE_RULE,
+                "rule": cache_rule,
                 "tmin_c": tmin.get(sid, np.nan),
             }
             for sid, val in fc.values_c.items()
@@ -388,7 +448,7 @@ def fetch_window(
             keep="last",
         )
         new_rows.clear()
-        save_cache(root, cache)
+        save_cache(root, cache, cache_filename)
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = {pool.submit(_one, job): job for job in jobs}
@@ -617,18 +677,23 @@ def rolling_train_dates(
     issue: date,
     *,
     window: int = ROLLING_WINDOW,
+    tz_name: str | None = None,
 ) -> list[date]:
     """Issue dates usable to fit the model issued at ``issue``.
 
-    A training issue date t contributes only if its verifying local day
-    ended before the issue instant: the cycle is 00Z on date D, i.e.
-    21:00 local on D−1, so even local day D−1 has not ended at issue
-    time — the verifying local day t+L must end at least one full day
-    before D, i.e. ``t + L + 2 ≤ D``. Returns up to ``window`` most
-    recent eligible dates, ascending; ``issue`` itself is excluded
-    (lead ≥ 1 guarantees this).
+    When ``tz_name`` is None, uses the Argentina UTC-3 rule (``t + L + 2 <= D``).
+    When ``tz_name`` is set, requires the verifying local day ``t + L`` in that
+    IANA timezone to end at or before ``00Z`` of ``issue``.
     """
-    eligible = sorted(d for d in all_dates if d + timedelta(days=lead + 2) <= issue)
+    if tz_name is None:
+        eligible = sorted(d for d in all_dates if d + timedelta(days=lead + 2) <= issue)
+    else:
+        issue_utc = datetime(issue.year, issue.month, issue.day, 0, 0, tzinfo=UTC)
+        eligible = sorted(
+            d
+            for d in all_dates
+            if local_day_utc_bounds(d + timedelta(days=lead), tz_name)[1] <= issue_utc
+        )
     return eligible[-window:]
 
 
@@ -642,24 +707,21 @@ def _evaluate_rolling_variable(
     variable: str = "t2m_max",
     value_column: str = "value_c",
     return_cases: bool = False,
+    cache_rule: str = CACHE_RULE,
+    station_locations: Mapping[str, str] | None = None,
 ) -> Any:
-    """Per-issue-date rolling fit (Run B); same cell schema as chronological.
-
-    For each issue date D and lead L: fit EMOS + QM on the up-to-``window``
-    most recent issue dates whose verifying local day ended at least one
-    full day before D (``t + L + 2 ≤ D``, see ``rolling_train_dates``).
-    Dates with fewer than MIN_SAMPLE training pairs are skipped entirely
-    (never scored as raw); cells with fewer than MIN_SAMPLE scored dates
-    end ``insufficient`` with NaN CRPSS. ``value_column`` names the cache
-    column holding the forecast for ``variable``.
-    """
+    """Per-issue-date rolling fit (Run B / global); same cell schema as chronological."""
     if cache.empty:
         raise ValueError("empty hindcast cache — nothing to score")
-    cache = _rule_filter(cache)
-    loc_map = location_to_station_id(find_repo_root())
-    id_to_loc = {v: k for k, v in loc_map.items()}
+    cache = _rule_filter(cache, cache_rule)
+    id_to_loc = (
+        dict(station_locations)
+        if station_locations is not None
+        else {v: k for k, v in location_to_station_id(find_repo_root()).items()}
+    )
     obs_idx = obs_lookup(obs)
     dates = sorted({pd.Timestamp(d).date() for d in cache["issue_date"].unique()})
+    station_by_id = {st.station_id: st for st in stations}
     station_ids = [st.station_id for st in stations]
     min_members = int(np.ceil(len(MEMBERS) * 4 / 5))
 
@@ -673,6 +735,8 @@ def _evaluate_rolling_variable(
 
     for lead in leads:
         for sid in station_ids:
+            st_obj = station_by_id[sid]
+            tz_arg = st_obj.timezone if cache_rule != CACHE_RULE else None
             sub = cache[(cache["lead_day"] == lead) & (cache["station_id"] == sid)]
             members_by_date: dict[date, dict[str, float]] = {}
             for r in sub.itertuples(index=False):
@@ -703,7 +767,9 @@ def _evaluate_rolling_variable(
                     or not np.isfinite(eval_obs)
                 ):
                     continue
-                candidates = rolling_train_dates(dates, lead, issue, window=window)
+                candidates = rolling_train_dates(
+                    dates, lead, issue, window=window, tz_name=tz_arg
+                )
                 train_pairs: list[tuple[np.ndarray, float]] = []
                 for day in candidates:
                     m = stack(members_by_date.get(day, {}))
@@ -743,6 +809,7 @@ def _evaluate_rolling_variable(
                 if return_cases:
                     case_records.append(
                         {
+                            "region": st_obj.region,
                             "station_id": sid,
                             "variable": variable,
                             "lead_day": lead,
@@ -765,26 +832,27 @@ def _evaluate_rolling_variable(
             raw = np.asarray(raw_list, dtype=float)
             emos_s = np.asarray(emos_list, dtype=float)
             qm_s = np.asarray(qm_list, dtype=float)
-            records.append(
-                {
-                    "label": HINDCAST_LABEL,
-                    "station_id": sid,
-                    "variable": variable,
-                    "lead_day": lead,
-                    "n_train": n_train,
-                    "n_eval": n_eval,
-                    "insufficient": insufficient,
-                    "crps_raw": float(raw.mean()) if n_eval else np.nan,
-                    "crps_emos": float(emos_s.mean()) if n_eval else np.nan,
-                    "crps_qm": float(qm_s.mean()) if n_eval else np.nan,
-                    "crpss_emos_vs_raw": (
-                        np.nan if insufficient else aggregate_crpss(raw, emos_s)
-                    ),
-                    "crpss_qm_vs_raw": (
-                        np.nan if insufficient else aggregate_crpss(raw, qm_s)
-                    ),
-                }
-            )
+            rec: dict[str, Any] = {
+                "label": HINDCAST_LABEL,
+                "station_id": sid,
+                "variable": variable,
+                "lead_day": lead,
+                "n_train": n_train,
+                "n_eval": n_eval,
+                "insufficient": insufficient,
+                "crps_raw": float(raw.mean()) if n_eval else np.nan,
+                "crps_emos": float(emos_s.mean()) if n_eval else np.nan,
+                "crps_qm": float(qm_s.mean()) if n_eval else np.nan,
+                "crpss_emos_vs_raw": (
+                    np.nan if insufficient else aggregate_crpss(raw, emos_s)
+                ),
+                "crpss_qm_vs_raw": (
+                    np.nan if insufficient else aggregate_crpss(raw, qm_s)
+                ),
+            }
+            if cache_rule != CACHE_RULE:
+                rec["region"] = st_obj.region
+            records.append(rec)
     cells_df = pd.DataFrame.from_records(records)
     if return_cases:
         return cells_df, pd.DataFrame.from_records(case_records)
@@ -799,13 +867,10 @@ def evaluate_rolling(
     leads: Sequence[int],
     window: int = ROLLING_WINDOW,
     return_cases: bool = False,
+    cache_rule: str = CACHE_RULE,
+    station_locations: Mapping[str, str] | None = None,
 ) -> Any:
-    """Rolling-45 scores for every cached variable (t2m_max primary).
-
-    Uses the CACHE_RULE forecast values only; t2m_min is scored only when
-    the cache carries actual ``tmin_c`` values (a present but all-NaN
-    column — the Run B TMAX-only fetch — is skipped).
-    """
+    """Rolling-45 scores for every cached variable (t2m_max primary)."""
     value_columns = {"t2m_max": "value_c"}
     if "tmin_c" in cache.columns and cache["tmin_c"].notna().any():
         value_columns["t2m_min"] = "tmin_c"
@@ -822,6 +887,8 @@ def evaluate_rolling(
                 variable=variable,
                 value_column=value_columns[variable],
                 return_cases=True,
+                cache_rule=cache_rule,
+                station_locations=station_locations,
             )
             cell_frames.append(cells_v)
             case_frames.append(cases_v)
@@ -839,6 +906,8 @@ def evaluate_rolling(
             variable=variable,
             value_column=value_columns[variable],
             return_cases=False,
+            cache_rule=cache_rule,
+            station_locations=station_locations,
         )
         for variable in value_columns
     ]
@@ -852,8 +921,9 @@ def write_outputs(
     *,
     mode: str,
     cases: pd.DataFrame | None = None,
+    out_dir_rel: Path = OUT_DIR_REL,
 ) -> list[Path]:
-    out_dir = root / OUT_DIR_REL
+    out_dir = root / out_dir_rel
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     csv_path = out_dir / f"crpss_{mode}_{stamp}.csv"
@@ -895,12 +965,33 @@ def write_outputs(
         f"- Mean CRPSS EMOS vs raw: **{mean_emos:.4f}**",
         f"- Mean CRPSS QM vs raw: **{mean_qm:.4f}**",
         "",
-        "A positive mean CRPSS is the Phase 2 exit-gate direction "
-        "(`docs/ROADMAP.md`: CRPSS > 0 of calibrated vs raw ensemble) **on this "
-        "hindcast sample only**. Cell-level `n_eval` and `insufficient` flags "
-        "follow MIN_SAMPLE = 10 (2026-11-14 rules 4–5).",
-        "",
     ]
+    if "region" in cells.columns and n_cells:
+        lines.extend(
+            [
+                "| Region | Stations | Sufficient cells | Mean EMOS CRPSS | Mean QM CRPSS |",
+                "|---|---:|---:|---:|---:|",
+            ]
+        )
+        for reg, grp in cells.groupby("region", sort=True):
+            suff = grp[~grp["insufficient"]] if "insufficient" in grp.columns else grp
+            n_stns = int(grp["station_id"].nunique())
+            e_m = float(suff["crpss_emos_vs_raw"].mean()) if not suff.empty else float("nan")
+            q_m = float(suff["crpss_qm_vs_raw"].mean()) if not suff.empty else float("nan")
+            lines.append(
+                f"| `{reg}` | {n_stns} | {len(suff)}/{len(grp)} | {e_m:.4f} | {q_m:.4f} |"
+            )
+        lines.append("")
+
+    lines.extend(
+        [
+            "A positive mean CRPSS is the Phase 2 exit-gate direction "
+            "(`docs/ROADMAP.md`: CRPSS > 0 of calibrated vs raw ensemble) **on this "
+            "hindcast sample only**. Cell-level `n_eval` and `insufficient` flags "
+            "follow MIN_SAMPLE = 10 (2026-11-14 rules 4–5).",
+            "",
+        ]
+    )
     md_path.write_text("\n".join(lines), encoding="utf-8")
     return [csv_path, md_path, json_path]
 
@@ -910,6 +1001,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--synthetic", action="store_true", help="offline synthetic path")
     parser.add_argument("--smoke", action="store_true", help="tiny real GEFS window")
     parser.add_argument("--refresh", action="store_true", help="ignore hindcast cache")
+    parser.add_argument(
+        "--scope",
+        choices=("argentina", "global"),
+        default="argentina",
+        help="argentina (Run B SMN) or global (132 stations, IEM + SMN)",
+    )
+    parser.add_argument("--iem-obs", type=Path, default=None, help="path to IEM global parquet")
+    parser.add_argument("--out-dir", type=Path, default=None, help="relative output directory")
     parser.add_argument("--n-train", type=int, default=DEFAULT_N_TRAIN)
     parser.add_argument(
         "--n-eval",
@@ -921,7 +1020,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--leads",
         type=int,
         nargs="+",
-        default=list(LEAD_DAYS_DEFAULT),
+        default=None,
         help="lead days to score",
     )
     parser.add_argument(
@@ -952,78 +1051,124 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if mean_e > 0 else 1
 
     root = find_repo_root()
-    stations = load_stations(root)
-    obs = load_observations(root)
-    # observation window
+    is_global = args.scope == "global"
+    if is_global:
+        stations = load_global_stations(root, include_argentina=True)
+        station_locs = global_station_locations(root, include_argentina=True)
+        obs = load_global_observations(root, iem_parquet=args.iem_obs, include_argentina=True)
+        cache_filename = "gefs_tmax_global.parquet"
+        cache_rule = GLOBAL_CACHE_RULE
+        fetch_fn = fetch_member_local_day_global
+        default_leads = list(GLOBAL_LEADS_DEFAULT)
+        out_dir_rel = args.out_dir or GLOBAL_OUT_DIR_REL
+    else:
+        stations = load_stations(root)
+        station_locs = None
+        obs = load_observations(root)
+        cache_filename = "gefs_tmax_station.parquet"
+        cache_rule = CACHE_RULE
+        fetch_fn = fetch_member_local_day
+        default_leads = list(LEAD_DAYS_DEFAULT)
+        out_dir_rel = args.out_dir or OUT_DIR_REL
+
     times = pd.to_datetime(obs["time"])
     obs_start, obs_end = times.min().date(), times.max().date()
     all_dates = issue_dates_between(obs_start, obs_end)
     if args.smoke:
-        # 10 train + 10 eval from the middle of the window, lead 1 only
         mid = len(all_dates) // 2
         window = all_dates[mid : mid + 20]
         n_train = 10
         leads = [1]
-        print(f"SMOKE window {window[0]} → {window[-1]} leads={leads}")
+        print(f"SMOKE ({args.scope}) window {window[0]} → {window[-1]} leads={leads}")
     else:
         window = all_dates
         n_train = min(args.n_train, len(window) - 20)
-        leads = list(args.leads)
+        leads = list(args.leads) if args.leads is not None else default_leads
         print(
-            f"window {window[0]} → {window[-1]} ({len(window)} days) "
+            f"window ({args.scope}) {window[0]} → {window[-1]} ({len(window)} days) "
             f"n_train={n_train} leads={leads}"
         )
 
     print(f"stations={len(stations)} members={len(MEMBERS)} provider={PROVIDER}")
-    cache = fetch_window(root, window, leads, stations, refresh=args.refresh)
+    cache = fetch_window(
+        root,
+        window,
+        leads,
+        stations,
+        refresh=args.refresh,
+        cache_filename=cache_filename,
+        cache_rule=cache_rule,
+        fetch_fn=fetch_fn,
+    )
     print(f"cache rows={len(cache)}")
     if args.fetch_only:
         n_rule = (
-            int((cache["rule"] == CACHE_RULE).sum())
+            int((cache["rule"] == cache_rule).sum())
             if "rule" in cache.columns
             else 0
         )
         print(
-            f"fetch-only: {n_rule} rows for rule {CACHE_RULE} "
+            f"fetch-only: {n_rule} rows for rule {cache_rule} "
             "(no scoring performed)"
         )
         return 0
     cases = None
-    if args.rolling:
+    if args.rolling or is_global:
         print(f"training=rolling-{ROLLING_WINDOW} (per issue date)")
         cells, cases = evaluate_rolling(
-            cache, obs, stations, leads=leads, return_cases=True
+            cache,
+            obs,
+            stations,
+            leads=leads,
+            return_cases=True,
+            cache_rule=cache_rule,
+            station_locations=station_locs,
         )
     else:
         cells = evaluate_from_cache(
             cache, obs, stations, n_train=n_train, leads=leads
         )
     meta = hindcast_metadata()
-    meta["mode"] = "smoke" if args.smoke else "full"
+    mode_prefix = "global_" if is_global else ""
+    meta["scope"] = args.scope
+    meta["mode"] = f"{mode_prefix}{'smoke' if args.smoke else 'full'}"
     meta["n_train_dates"] = n_train
     meta["training"] = (
-        f"rolling-{ROLLING_WINDOW}" if args.rolling else f"chronological-{n_train}"
+        f"rolling-{ROLLING_WINDOW}" if (args.rolling or is_global) else f"chronological-{n_train}"
     )
-    meta["cache_rule"] = CACHE_RULE
+    meta["cache_rule"] = cache_rule
     meta["forecast_mapping"] = (
-        "local day V=t+L (America/Argentina/Buenos_Aires, UTC-3): "
-        "t2m_max=max(TMAX 06-12,12-18,18-24 UTC of V); "
-        "every message selected by its exact idx label (amendment §2b); "
-        "Run B fetches/scores t2m_max only — no TMIN (amendment §5)"
+        "per-station IANA local day V=t+L: max over all complete 6h TMAX periods inside local day "
+        "(amendment 2026-12-09)"
+        if is_global
+        else (
+            "local day V=t+L (America/Argentina/Buenos_Aires, UTC-3): "
+            "t2m_max=max(TMAX 06-12,12-18,18-24 UTC of V); "
+            "every message selected by its exact idx label (amendment §2b); "
+            "Run B fetches/scores t2m_max only — no TMIN (amendment §5)"
+        )
     )
     meta["leads"] = list(leads)
     meta["window_start"] = window[0].isoformat()
     meta["window_end"] = window[-1].isoformat()
-    meta["obs_source"] = "smn-regtemp capture (local_calendar)"
+    meta["obs_source"] = (
+        "iem-asos (global METAR, ok only) + smn-regtemp (AR)"
+        if is_global
+        else "smn-regtemp capture (local_calendar)"
+    )
     meta["n_cells"] = int(len(cells))
     import hashlib
     inputs = [REGTEMP_REL, CATALOGUE_REL, REGION_REL]
+    if is_global:
+        inputs.append(args.iem_obs or IEM_CACHE_REL)
     meta["input_sha256"] = {
         str(p).replace("\\", "/"): hashlib.sha256((root / p).read_bytes()).hexdigest()
         for p in inputs
         if (root / p).is_file()
     }
-    paths = write_outputs(root, cells, meta, mode=meta["mode"], cases=cases)
+    paths = write_outputs(
+        root, cells, meta, mode=meta["mode"], cases=cases, out_dir_rel=out_dir_rel
+    )
     print(f"wrote {paths[0]}")
     if not cells.empty and "crpss_emos_vs_raw" in cells:
         sufficient = cells.loc[~cells["insufficient"]]

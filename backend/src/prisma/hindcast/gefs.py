@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -24,6 +25,9 @@ MEMBER_FRACTION_NUM, MEMBER_FRACTION_DEN = 4, 5  # ≥ 80 % (2026-11-14 rule 1)
 LEAD_DAYS_DEFAULT = (1, 3, 7, 10, 15)
 CYCLE = "00"
 TIMEOUT = 120
+GEFS_MAX_FORECAST_HOUR = 384
+MIN_LOCAL_DAY_PERIODS = 3
+GLOBAL_CACHE_RULE = "localday-tz-v1"
 
 # eccodes MEMFS definition load races across threads → decode must be serial.
 _DECODE_LOCK = threading.Lock()
@@ -38,6 +42,8 @@ class StationPoint:
     station_id: str
     lat: float
     lon: float  # degrees east, may be negative (Argentina)
+    timezone: str = "America/Argentina/Buenos_Aires"
+    region: str = "argentina"
 
 
 @dataclass(frozen=True)
@@ -160,6 +166,38 @@ def local_day_periods(
     """
     base = 24 * int(lead_day)
     return tuple((base + s, base + e) for s, e in periods)
+
+
+def local_day_utc_bounds(local_day: date, tz_name: str) -> tuple[datetime, datetime]:
+    """UTC [start, end) instants of ``local_day`` in IANA timezone ``tz_name``."""
+    tz = ZoneInfo(tz_name)
+    start_utc = datetime(
+        local_day.year, local_day.month, local_day.day, 0, 0, tzinfo=tz
+    ).astimezone(UTC)
+    next_day = local_day + timedelta(days=1)
+    end_utc = datetime(
+        next_day.year, next_day.month, next_day.day, 0, 0, tzinfo=tz
+    ).astimezone(UTC)
+    return start_utc, end_utc
+
+
+def local_day_periods_for_tz(
+    issue: date,
+    lead_day: int,
+    tz_name: str,
+    *,
+    max_forecast_hour: int = GEFS_MAX_FORECAST_HOUR,
+) -> tuple[tuple[int, int], ...]:
+    """Complete 6-hour GEFS TMAX periods inside local day V = issue + lead_day."""
+    issue_utc = datetime(issue.year, issue.month, issue.day, 0, 0, tzinfo=UTC)
+    start_utc, end_utc = local_day_utc_bounds(issue + timedelta(days=int(lead_day)), tz_name)
+    h0 = (start_utc - issue_utc).total_seconds() / 3600.0
+    h1 = (end_utc - issue_utc).total_seconds() / 3600.0
+    return tuple(
+        (fh, fh + 6)
+        for fh in range(0, max_forecast_hour, 6)
+        if fh >= h0 and fh + 6 <= h1 and fh + 6 <= max_forecast_hour
+    )
 
 
 def find_field_range_for_period(
@@ -510,6 +548,88 @@ def fetch_member_local_day(
     )
 
 
+def fetch_member_local_day_global(
+    issue: date,
+    member: str,
+    lead_day: int,
+    stations: Sequence[StationPoint],
+    http_get: HttpGet = default_http_get,
+    bucket: str = DEFAULT_BUCKET,
+    *,
+    min_periods: int = MIN_LOCAL_DAY_PERIODS,
+) -> MemberForecast | None:
+    """Global multi-timezone local-day t2m_max for V = issue + lead_day.
+
+    Computes each station's complete 6-hour TMAX periods in its IANA timezone,
+    downloads the union of distinct GRIB files once, and aggregates per station.
+    """
+    station_plans: dict[str, tuple[tuple[int, int], ...]] = {}
+    needed_by_hour: dict[int, list[StationPoint]] = {}
+    for st in stations:
+        plan = local_day_periods_for_tz(issue, lead_day, st.timezone)
+        if len(plan) < min_periods:
+            continue
+        station_plans[st.station_id] = plan
+        for _, end_h in plan:
+            needed_by_hour.setdefault(end_h, []).append(st)
+
+    if not needed_by_hour:
+        return None
+
+    period_values: dict[tuple[int, int], dict[str, float]] = {}
+    keys: list[str] = []
+    layout = ""
+    for hour in sorted(needed_by_hour):
+        resolved = resolve_key(issue, member, hour, http_get, bucket)
+        if resolved is None:
+            continue
+        key, probed_size = resolved
+        base = f"{bucket}/{key.key}"
+        status, idx_body, _ = http_get(f"{base}.idx")
+        if status != 200 or not idx_body:
+            continue
+        records = parse_idx(idx_body.decode("utf-8", errors="replace"))
+        file_size = probed_size if probed_size > 0 else 5_000_000
+        period = (hour - 6, hour)
+        rng = find_field_range_for_period(records, "TMAX", period[0], period[1], file_size)
+        if rng is None:
+            continue
+        status2, blob, _ = http_get(base, {"Range": f"bytes={rng[0]}-{rng[1]}"})
+        if status2 not in (200, 206) or not blob:
+            continue
+        try:
+            field, lats, lons = decode_tmax_from_grib_bytes(blob)
+        except Exception:
+            continue
+        vals: dict[str, float] = {}
+        for st in needed_by_hour[hour]:
+            try:
+                vals[st.station_id] = kelvin_to_celsius(
+                    sample_nearest(field, lats, lons, st.lat, st.lon)
+                )
+            except ValueError:
+                continue
+        if vals:
+            period_values[period] = vals
+            keys.append(key.key)
+            layout = key.layout
+
+    values_c: dict[str, float] = {}
+    for sid, plan in station_plans.items():
+        if all(p in period_values and sid in period_values[p] for p in plan):
+            values_c[sid] = max(period_values[p][sid] for p in plan)
+    if not values_c:
+        return None
+    return MemberForecast(
+        issue_date=issue,
+        lead_day=lead_day,
+        member=member,
+        values_c=values_c,
+        layout=layout,
+        key=";".join(keys),
+    )
+
+
 def issue_dates_between(start: date, end: date) -> list[date]:
     """Inclusive date range."""
     if end < start:
@@ -585,11 +705,14 @@ def parse_issue_date(key: str) -> date | None:
 __all__ = [
     "CYCLE",
     "DEFAULT_BUCKET",
+    "GEFS_MAX_FORECAST_HOUR",
+    "GLOBAL_CACHE_RULE",
     "HINDCAST_LABEL",
     "LEAD_DAYS_DEFAULT",
     "LOCAL_DAY_TMAX_PERIODS",
     "LOCAL_DAY_TMIN_PERIODS",
     "MEMBERS",
+    "MIN_LOCAL_DAY_PERIODS",
     "N_MEMBERS",
     "PROVIDER",
     "GefsKey",
@@ -600,6 +723,7 @@ __all__ = [
     "candidate_keys",
     "decode_tmax_from_grib_bytes",
     "fetch_member_local_day",
+    "fetch_member_local_day_global",
     "fetch_member_tmax",
     "find_field_range",
     "find_field_range_for_period",
@@ -608,6 +732,8 @@ __all__ = [
     "kelvin_to_celsius",
     "lead_forecast_hour",
     "local_day_periods",
+    "local_day_periods_for_tz",
+    "local_day_utc_bounds",
     "modern_key",
     "parse_idx",
     "required_members",

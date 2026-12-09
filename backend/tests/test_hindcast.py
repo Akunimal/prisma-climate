@@ -365,3 +365,91 @@ def test_fetch_member_local_day_default_fetches_tmax_only(
     # would push the range to 6999); file 48 has no TMIN record at all
     assert ranges == ["bytes=5000-5999", "bytes=5000-5999", "bytes=5000-6999"]
     assert fc.values_min_c is None
+
+
+def test_local_day_periods_for_tz_matches_argentina_rule_2b() -> None:
+    from prisma.hindcast.gefs import local_day_periods_for_tz
+
+    issue = date(2026, 5, 12)
+    assert local_day_periods_for_tz(issue, 1, "America/Argentina/Buenos_Aires") == (
+        (30, 36),
+        (36, 42),
+        (42, 48),
+    )
+
+
+def test_local_day_periods_for_tz_covers_dst_and_extreme_offsets() -> None:
+    from prisma.hindcast.gefs import local_day_periods_for_tz
+
+    # Pacific/Auckland (UTC+13 in Jan): V=2026-01-16 spans [2026-01-15 11Z, 11Z) -> [11, 35)
+    assert local_day_periods_for_tz(date(2026, 1, 15), 1, "Pacific/Auckland") == (
+        (12, 18),
+        (18, 24),
+        (24, 30),
+    )
+    # Europe/Paris (UTC+2 in summer) + 23h DST spring-forward (2026-03-29): [23Z 03-28, 22Z 03-29)
+    # From issue 2026-03-28 00Z (lead 1): hours [23, 46) -> 24-30, 30-36, 36-42
+    assert local_day_periods_for_tz(date(2026, 3, 28), 1, "Europe/Paris") == (
+        (24, 30),
+        (30, 36),
+        (36, 42),
+    )
+    # Asia/Kolkata (UTC+5:30): V=2026-01-16 spans [18.5, 42.5) -> 24-30, 30-36, 36-42
+    assert local_day_periods_for_tz(date(2026, 1, 15), 1, "Asia/Kolkata") == (
+        (24, 30),
+        (30, 36),
+        (36, 42),
+    )
+    # Pacific/Honolulu (UTC-10): lead 14 has >=3 periods, lead 15 hits f384 ceiling (only 2)
+    assert len(local_day_periods_for_tz(date(2026, 1, 15), 14, "Pacific/Honolulu")) >= 3
+    assert local_day_periods_for_tz(date(2026, 1, 15), 15, "Pacific/Honolulu") == (
+        (372, 378),
+        (378, 384),
+    )
+
+
+def test_fetch_member_local_day_global_fetches_each_file_once_for_multi_tz(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from prisma.hindcast import gefs
+
+    issue = date(2026, 5, 12)
+    # At lead 1:
+    # - Buenos Aires (UTC-3): 30-36, 36-42, 42-48 -> files 36, 42, 48
+    # - London (UTC+1 in May): [23, 47) -> 24-30, 30-36, 36-42 -> files 30, 36, 42
+    # - Tokyo (UTC+9): [15, 39) -> 18-24, 24-30, 30-36 -> files 24, 30, 36
+    # Union of files = {24, 30, 36, 42, 48} (each fetched once!)
+    stations = [
+        StationPoint(
+            "ar", -34.6, -58.4, timezone="America/Argentina/Buenos_Aires", region="argentina"
+        ),
+        StationPoint("uk", 51.5, -0.1, timezone="Europe/London", region="europe"),
+        StationPoint("jp", 35.7, 139.7, timezone="Asia/Tokyo", region="asia"),
+    ]
+    files = {
+        24: {"tmax": 29, "tmin": None},
+        30: {"tmax": 22, "tmin": None},
+        36: {"tmax": 25, "tmin": None},
+        42: {"tmax": 27, "tmin": None},
+        48: {"tmax": 31, "tmin": None},
+    }
+    fake_http = _fake_localday_http(files)
+    idx_calls: list[str] = []
+
+    def counting_http(
+        url: str, headers: dict[str, str] | None = None
+    ) -> tuple[int, bytes, dict[str, str]]:
+        if url.endswith(".idx"):
+            idx_calls.append(url)
+        return fake_http(url, headers)
+
+    monkeypatch.setattr(gefs, "decode_tmax_from_grib_bytes", _fake_decode_marker)
+
+    fc = gefs.fetch_member_local_day_global(
+        issue, "gec00", 1, stations, http_get=counting_http
+    )
+    assert fc is not None
+    assert len(idx_calls) == 5  # 24, 30, 36, 42, 48 each fetched once
+    assert fc.values_c["ar"] == pytest.approx(31.0)  # max(25, 27, 31)
+    assert fc.values_c["uk"] == pytest.approx(27.0)  # max(22, 25, 27)
+    assert fc.values_c["jp"] == pytest.approx(29.0)  # max(29, 22, 25)
