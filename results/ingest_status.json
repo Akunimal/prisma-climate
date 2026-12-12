@@ -1,5 +1,5 @@
 {
-  "last_run": "2026-12-11T13:00:24",
+  "last_run": "2026-12-11T23:57:52",
   "region": "global",
   "rows": {
     "openmeteo-ensemble": 519552
@@ -7,11 +7,13 @@
   "failures": [],
   "status": "ok",
   "archive_watchdog": {
-    "checked_at": "2026-12-11T14:11:03Z",
+    "checked_at": "2026-12-12T01:00:28Z",
     "since": "2026-11-11",
-    "as_of": "2026-12-11",
+    "as_of": "2026-12-12",
     "archived_issue_dates": 31,
-    "missing_issue_dates": [],
+    "missing_issue_dates": [
+      "2026-12-12"
+    ],
     "note": "visibility only; no repair is performed by this check; the HF listing can be cache-prone, so a missing day may be a false positive \u2014 verify against the dataset before acting"
   }
 }
