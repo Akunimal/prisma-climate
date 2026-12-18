@@ -453,3 +453,13 @@ def test_fetch_member_local_day_global_fetches_each_file_once_for_multi_tz(
     assert fc.values_c["ar"] == pytest.approx(31.0)  # max(25, 27, 31)
     assert fc.values_c["uk"] == pytest.approx(27.0)  # max(22, 25, 27)
     assert fc.values_c["jp"] == pytest.approx(29.0)  # max(29, 22, 25)
+
+
+def test_candidate_keys_prefers_modern_ap5_for_gefs_v12() -> None:
+    cands = candidate_keys(date(2026, 5, 12), "gec00", 24)
+    assert [k.layout for k in cands] == ["modern_ap5", "modern_sp25", "flat"]
+
+
+def test_candidate_keys_keeps_flat_first_for_legacy_dates() -> None:
+    cands = candidate_keys(date(2017, 1, 1), "gec00", 24)
+    assert [k.layout for k in cands] == ["flat", "modern_ap5", "modern_sp25"]

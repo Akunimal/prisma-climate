@@ -28,6 +28,7 @@ TIMEOUT = 120
 GEFS_MAX_FORECAST_HOUR = 384
 MIN_LOCAL_DAY_PERIODS = 3
 GLOBAL_CACHE_RULE = "localday-tz-v1"
+GEFS_V12_START = date(2020, 9, 23)
 
 # eccodes MEMFS definition load races across threads → decode must be serial.
 _DECODE_LOCK = threading.Lock()
@@ -82,12 +83,13 @@ def modern_sp25_key(issue: date, member: str, hour: int) -> str:
 
 
 def candidate_keys(issue: date, member: str, hour: int) -> list[GefsKey]:
-    """Layouts to try in order (flat first when present, then ap5, then sp25)."""
-    return [
-        GefsKey(issue, member, hour, flat_key(issue, member, hour), "flat"),
-        GefsKey(issue, member, hour, modern_key(issue, member, hour), "modern_ap5"),
-        GefsKey(issue, member, hour, modern_sp25_key(issue, member, hour), "modern_sp25"),
-    ]
+    """Layouts to try in order (modern_ap5 first for GEFS v12, flat first for legacy)."""
+    flat = GefsKey(issue, member, hour, flat_key(issue, member, hour), "flat")
+    ap5 = GefsKey(issue, member, hour, modern_key(issue, member, hour), "modern_ap5")
+    sp25 = GefsKey(issue, member, hour, modern_sp25_key(issue, member, hour), "modern_sp25")
+    if issue >= GEFS_V12_START:
+        return [ap5, sp25, flat]
+    return [flat, ap5, sp25]
 
 
 def parse_idx(text: str) -> list[tuple[int, int, str]]:
