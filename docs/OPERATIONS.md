@@ -36,4 +36,21 @@ Disabling the task does not touch the script or the log; the log (`%LOCALAPPDATA
 
 **Why the hour matters.** The three earlier issue dates carry issue times 2026-11-11 16:27:24, 2026-11-12 08:31:23 and 2026-11-13 16:24:08 UTC; 00:16:46 is a **fourth, distinct issue hour** and the first midnight fetch, so the issue-hour distribution now holds two dates per protocol section 3.2.2 band (`results/archive_issue_hours/`). This is provenance for **sample metadata only**: no CRPS, Brier or reliability value is computed, printed, logged or written on real data here (the 15-issue-date gate stood at 4/15 on 2026-11-14; earliest open 2026-11-25).
 
+## Phase 1 — 30-day unattended ingest audit (2026-12-18)
+
+Verified directly from `results/ingest_status.json` (`archived_issue_dates = 38`, `missing_issue_dates = []`, `status = "ok"`, `failures = []`) and `gh run list --workflow ingest.yml --limit 250`:
+
+- **Total archive window (`2026-11-11` → `2026-12-18`):** `38` archived issue dates, `0` missing.
+- **Scheduled ingest window (`2026-11-13` → `2026-12-18`):** `36` consecutive calendar days with `>= 3` successful `event=schedule` runs every single day (`min_sched_ok = 3`, `0` days with `0` scheduled successes).
+- **Trigger nuance (`first_ok`):** On **7 of those 36 days**, an `event=workflow_dispatch` run was the **first** successful run of the UTC day (even though `event=schedule` also succeeded `>= 3` times on each of those days):
+  - `2026-11-14` (`00:16:33Z`, documented manual test above)
+  - `2026-11-15` (`13:00:04Z`, `PRISMA daily dispatch`)
+  - `2026-11-16` (`13:00:04Z`, `PRISMA daily dispatch`)
+  - `2026-11-22` (`13:00:03Z`, `PRISMA daily dispatch`)
+  - `2026-11-23` (`16:57:41Z`, `workflow_dispatch`)
+  - `2026-11-29` (`13:00:04Z`, `PRISMA daily dispatch`)
+  - `2026-12-18` (`13:00:04Z`, `PRISMA daily dispatch`)
+- **Since the documented `2026-11-14` manual test (`2026-11-15` → `2026-12-18`):** `34` consecutive calendar days with zero manual human rescues.
+
+
 
