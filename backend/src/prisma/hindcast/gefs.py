@@ -32,6 +32,7 @@ GEFS_V12_START = date(2020, 9, 23)
 
 # eccodes MEMFS definition load races across threads → decode must be serial.
 _DECODE_LOCK = threading.Lock()
+_HTTP_LOCAL = threading.local()
 
 # Nearest-neighbour station sampling on the 1° GEFS grid.
 # Stations come from configs/regions/argentina.yaml at runtime; these are
@@ -324,12 +325,21 @@ HttpGet = Callable[[str, Mapping[str, str] | None], tuple[int, bytes, Mapping[st
 """Return (status, body, headers)."""
 
 
+def _http_session() -> Any:
+    """Thread-local requests.Session for HTTP keep-alive / TLS reuse against S3."""
+    sess = getattr(_HTTP_LOCAL, "session", None)
+    if sess is None:
+        import requests
+
+        sess = requests.Session()
+        _HTTP_LOCAL.session = sess
+    return sess
+
+
 def default_http_get(
     url: str, headers: Mapping[str, str] | None = None
 ) -> tuple[int, bytes, Mapping[str, str]]:
-    import requests
-
-    r = requests.get(url, headers=dict(headers or {}), timeout=TIMEOUT)
+    r = _http_session().get(url, headers=dict(headers or {}), timeout=TIMEOUT)
     return r.status_code, r.content, dict(r.headers)
 
 
