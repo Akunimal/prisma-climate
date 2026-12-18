@@ -52,5 +52,21 @@ Verified directly from `results/ingest_status.json` (`archived_issue_dates = 38`
   - `2026-12-18` (`13:00:04Z`, `PRISMA daily dispatch`)
 - **Since the documented `2026-11-14` manual test (`2026-11-15` → `2026-12-18`):** `34` consecutive calendar days with zero manual human rescues.
 
+## Global hindcast nightly downloader (`PRISMA hindcast nightly`)
+
+Registered on `2026-12-18` to complete `data/cache/hindcast/gefs_tmax_global.parquet` (`2025-11-11` → `2026-11-10`, `leads = 1, 3, 7, 10, 14`, `132` stations) inside the owner's nightly window without hitting the daily ~05:00 router reset:
+
+- **Script:** `scripts/hindcast_nightly.ps1` (supports `-DryRun`).
+- **Schedule:** daily at **`02:00` local** (`America/Argentina/Buenos_Aires`, UTC−3); stops starting new chunks at **`04:45` local** (15-min buffer before router reset). `StartWhenAvailable = $false`, `ExecutionTimeLimit = 3h10m`, `MultipleInstances = IgnoreNew`.
+- **Chunking:** `10`-day chunks (`~310` slots, `~4 min` each at measured `0.77 s/slot` with `modern_ap5` first + `requests.Session()` keep-alive), atomic `.tmp` + `os.replace()` cache writes after every chunk.
+- **Auto-finish:** when all `365 × 5` issue-lead slots reach `>= 25/31` members, runs `run_crpss --scope global --leads 1 3 7 10 14 --rolling`, writes `%LOCALAPPDATA%\prisma-climate\hindcast_nightly.done`, and disables the scheduled task.
+- **Log:** `%LOCALAPPDATA%\prisma-climate\hindcast_nightly.log` (outside the repository).
+- **Control (PowerShell):**
+  ```powershell
+  Disable-ScheduledTask -TaskName 'PRISMA hindcast nightly'
+  Enable-ScheduledTask  -TaskName 'PRISMA hindcast nightly'
+  Unregister-ScheduledTask -TaskName 'PRISMA hindcast nightly' -Confirm:$false
+  ```
+
 
 
