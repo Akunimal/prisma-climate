@@ -404,3 +404,38 @@ def test_global_outputs_land_in_isolated_hindcast_global_dir(tmp_path: Path) -> 
     )
     assert all(p.parent == tmp_path / "results" / "hindcast_global" for p in paths)
     assert not (tmp_path / "results" / "hindcast").exists()
+
+
+def test_save_cache_is_atomic_and_leaves_no_tmp(tmp_path: Path) -> None:
+    from prisma.calibrate.run_crpss import CACHE_REL, save_cache
+
+    df = pd.DataFrame(
+        [
+            {
+                "issue_date": "2026-05-12",
+                "lead_day": 1,
+                "member": "gec00",
+                "station_id": "buenos_aires",
+                "value_c": 20.0,
+            }
+        ]
+    )
+    save_cache(tmp_path, df, "gefs_tmax_global.parquet")
+    out = tmp_path / CACHE_REL / "gefs_tmax_global.parquet"
+    assert out.is_file()
+    assert not out.with_suffix(out.suffix + ".tmp").exists()
+    assert len(pd.read_parquet(out)) == 1
+
+
+def test_filter_window_dates_validates_bounds() -> None:
+    from prisma.calibrate.run_crpss import filter_window_dates
+
+    dates = [date(2026, 5, 1), date(2026, 5, 2), date(2026, 5, 3)]
+    assert filter_window_dates(dates, start=date(2026, 5, 2), end=date(2026, 5, 3)) == [
+        date(2026, 5, 2),
+        date(2026, 5, 3),
+    ]
+    with pytest.raises(ValueError, match="start after end"):
+        filter_window_dates(dates, start=date(2026, 5, 4), end=date(2026, 5, 2))
+    with pytest.raises(ValueError, match="empty"):
+        filter_window_dates(dates, start=date(2026, 6, 1), end=date(2026, 6, 5))

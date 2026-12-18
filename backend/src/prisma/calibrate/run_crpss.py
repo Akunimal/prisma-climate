@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -324,7 +325,28 @@ def save_cache(
 ) -> None:
     path = _cache_path(root, filename)
     path.parent.mkdir(parents=True, exist_ok=True)
-    frame.to_parquet(path, index=False)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    frame.to_parquet(tmp, index=False)
+    os.replace(tmp, path)
+
+
+def filter_window_dates(
+    dates: Sequence[date],
+    *,
+    start: date | None = None,
+    end: date | None = None,
+) -> list[date]:
+    """Filter issue dates to inclusive [start, end], raising ValueError if invalid/empty."""
+    if start is not None and end is not None and start > end:
+        raise ValueError(f"start after end: {start} > {end}")
+    out = [
+        d
+        for d in dates
+        if (start is None or d >= start) and (end is None or d <= end)
+    ]
+    if not out:
+        raise ValueError(f"filtered window is empty (start={start}, end={end})")
+    return out
 
 
 def _rule_filter(cache: pd.DataFrame, rule: str = CACHE_RULE) -> pd.DataFrame:
@@ -1024,6 +1046,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="lead days to score",
     )
     parser.add_argument(
+        "--start",
+        type=date.fromisoformat,
+        default=None,
+        help="optional inclusive start issue date (YYYY-MM-DD)",
+    )
+    parser.add_argument(
+        "--end",
+        type=date.fromisoformat,
+        default=None,
+        help="optional inclusive end issue date (YYYY-MM-DD)",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=8,
+        help="parallel S3 fetch workers (default: 8)",
+    )
+    parser.add_argument(
         "--rolling",
         action="store_true",
         help=f"per-issue-date fit on the {ROLLING_WINDOW} most recent "
@@ -1081,8 +1121,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         leads = [1]
         print(f"SMOKE ({args.scope}) window {window[0]} → {window[-1]} leads={leads}")
     else:
-        window = all_dates
-        n_train = min(args.n_train, len(window) - 20)
+        window = (
+            filter_window_dates(all_dates, start=args.start, end=args.end)
+            if (args.start is not None or args.end is not None)
+            else all_dates
+        )
+        n_train = min(args.n_train, max(1, len(window) - 20))
         leads = list(args.leads) if args.leads is not None else default_leads
         print(
             f"window ({args.scope}) {window[0]} → {window[-1]} ({len(window)} days) "
@@ -1096,6 +1140,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         leads,
         stations,
         refresh=args.refresh,
+        max_workers=args.workers,
         cache_filename=cache_filename,
         cache_rule=cache_rule,
         fetch_fn=fetch_fn,
