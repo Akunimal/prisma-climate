@@ -21,6 +21,9 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $logDir = Join-Path $env:LOCALAPPDATA 'prisma-climate'
@@ -140,7 +143,7 @@ print(json.dumps({"pending_chunks": len(pending), "chunks": pending}))
         $out = uv run --project backend python -m prisma.calibrate.run_crpss --scope global --leads $chunk.lead --start $chunk.start --end $chunk.end --workers $Workers --fetch-only 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) {
             $summary = ($out -replace '\s+', ' ').Trim()
-            if ($summary.Length -gt 300) { $summary = $summary.Substring(0, 300) }
+            if ($summary.Length -gt 350) { $summary = $summary.Substring($summary.Length - 350) }
             Write-NightlyLog ("WARN lead={0} {1}..{2} exit={3} {4}" -f $chunk.lead, $chunk.start, $chunk.end, $LASTEXITCODE, $summary)
         } else {
             $ran += 1
