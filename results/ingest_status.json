@@ -1,5 +1,5 @@
 {
-  "last_run": "2026-12-26T13:00:24",
+  "last_run": "2026-12-26T15:56:10",
   "region": "global",
   "rows": {
     "openmeteo-ensemble": 519552
@@ -7,7 +7,7 @@
   "failures": [],
   "status": "ok",
   "archive_watchdog": {
-    "checked_at": "2026-12-26T13:49:51Z",
+    "checked_at": "2026-12-26T16:02:25Z",
     "since": "2026-11-11",
     "as_of": "2026-12-26",
     "archived_issue_dates": 46,
